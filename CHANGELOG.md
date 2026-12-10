@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
+## 0.3.0 - 2026-12-10
+
+Final release of the 0.3 line. Consolidates 0.2.5 as the stable baseline for
+the transaction, SQL and client APIs. No breaking changes since 0.2.5.
+
 ## 0.2.5 - 2026-12-10
 
 ### Added
