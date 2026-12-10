@@ -165,6 +165,14 @@ cargo run --bin mateodb-server -- --data ./data --addr 127.0.0.1:7700 --token se
 | `PUT` | `/v1/{collection}/{key}` | Write a JSON document |
 | `DELETE` | `/v1/{collection}/{key}` | Delete a document |
 | `POST` | `/v1/sql` | Run one SQL statement (`{"query": "..."}`) |
+| `POST` | `/v1/tx/begin` | Start a session transaction |
+| `POST` | `/v1/tx/commit` | Commit the session transaction |
+| `POST` | `/v1/tx/rollback` | Roll back the session transaction |
+
+Session transactions: `begin` returns a transaction id. Send it as
+`X-Transaction-Id` on every request that belongs to the transaction. While one
+transaction is open, other sessions wait (up to 30 seconds) instead of seeing
+uncommitted data.
 
 When a token is configured, every request must include
 `Authorization: Bearer <token>`.

@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Added
+
+- Per-session transactions over HTTP: `POST /v1/tx/begin`, `/v1/tx/commit`
+  and `/v1/tx/rollback`, with the `X-Transaction-Id` header.
+- A transaction gate that keeps other sessions from observing uncommitted
+  writes (they wait, with a timeout).
+
 ## 0.3.0 - 2026-12-10
 
 Final release of the 0.3 line. Consolidates 0.2.5 as the stable baseline for
