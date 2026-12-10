@@ -37,10 +37,15 @@
 //! Start the mateodb-server binary with the --data, --addr and --token flags,
 //! for example: mateodb-server --data ./data --addr 127.0.0.1:7700 --token secret
 
+pub mod client;
 pub mod error;
+pub mod index;
 pub mod server;
+pub mod sql;
 pub mod store;
 
+pub use client::Client;
 pub use error::{MateoDBError, Result};
 pub use server::{run, ServerConfig};
+pub use sql::{execute as execute_sql, QueryResult, SqlError};
 pub use store::MateoDB;

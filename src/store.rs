@@ -4,7 +4,7 @@
 //! in memory, so committed data survives crashes. [MateoDB::compact] folds
 //! the log into snapshot.json and truncates the WAL.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::error::{MateoDBError, Result};
+use crate::index::SecondaryIndex;
 
 const SNAPSHOT_FILE: &str = "snapshot.json";
 const WAL_FILE: &str = "wal.log";
@@ -20,6 +21,10 @@ const WAL_FILE: &str = "wal.log";
 ///
 /// Each collection behaves like a table of documents keyed by a string.
 /// Values are arbitrary JSON values.
+///
+/// Transactions use snapshot isolation: reads see the state captured at
+/// [MateoDB::begin] plus the transaction's own writes, and [MateoDB::commit]
+/// fails with a conflict if another writer changed a touched key.
 ///
 /// # Example
 ///
@@ -35,18 +40,13 @@ pub struct MateoDB {
     collections: HashMap<String, HashMap<String, Value>>,
     wal: Option<File>,
     transaction: Option<ActiveTransaction>,
-}
-
-#[derive(Debug)]
-struct Undo {
-    collection: String,
-    key: String,
-    previous: Option<Value>,
+    indexes: HashMap<(String, String), SecondaryIndex>,
 }
 
 #[derive(Debug, Default)]
 struct ActiveTransaction {
-    undo: Vec<Undo>,
+    snapshot: HashMap<String, HashMap<String, Value>>,
+    writes: HashMap<String, HashMap<String, Option<Value>>>,
     records: Vec<Value>,
 }
 
@@ -95,42 +95,62 @@ impl MateoDB {
             collections,
             wal: Some(wal),
             transaction: None,
+            indexes: HashMap::new(),
         };
         db.replay()?;
         Ok(db)
     }
 
     /// Returns the value stored at collection/key, if any.
+    ///
+    /// Inside a transaction this reads from the transaction snapshot plus its
+    /// own writes.
     #[must_use]
     pub fn get(&self, collection: &str, key: &str) -> Option<&Value> {
+        if let Some(transaction) = &self.transaction {
+            if let Some(entry) = transaction
+                .writes
+                .get(collection)
+                .and_then(|entries| entries.get(key))
+            {
+                return entry.as_ref();
+            }
+            return transaction
+                .snapshot
+                .get(collection)
+                .and_then(|entries| entries.get(key));
+        }
         self.collections
             .get(collection)
             .and_then(|entries| entries.get(key))
     }
 
-    /// Inserts or replaces a value and durably appends the change to the WAL.
+    /// Inserts or replaces a value.
+    ///
+    /// Outside a transaction the change is durably appended to the WAL. Inside
+    /// a transaction it is buffered until [MateoDB::commit].
     ///
     /// # Errors
     ///
     /// Returns [MateoDBError] if the record cannot be written or synced.
     pub fn set(&mut self, collection: &str, key: &str, value: Value) -> Result<()> {
+        self.invalidate_indexes(collection);
         let record = json!({
             "op": "set",
             "collection": collection,
             "key": key,
-            "value": value.clone(),
+            "value": value,
         });
-        let previous = self.get(collection, key).cloned();
         if let Some(transaction) = self.transaction.as_mut() {
-            transaction.undo.push(Undo {
-                collection: collection.to_string(),
-                key: key.to_string(),
-                previous,
-            });
+            transaction
+                .writes
+                .entry(collection.to_string())
+                .or_default()
+                .insert(key.to_string(), Some(value));
             transaction.records.push(record);
-        } else {
-            self.append(&record)?;
+            return Ok(());
         }
+        self.append(&record)?;
         self.collections
             .entry(collection.to_string())
             .or_default()
@@ -144,29 +164,30 @@ impl MateoDB {
     ///
     /// Returns [MateoDBError] if the deletion cannot be written to the WAL.
     pub fn delete(&mut self, collection: &str, key: &str) -> Result<bool> {
-        let Some(previous) = self.get(collection, key).cloned() else {
+        if self.get(collection, key).is_none() {
             return Ok(false);
-        };
+        }
+        self.invalidate_indexes(collection);
         let record = json!({
             "op": "delete",
             "collection": collection,
             "key": key,
         });
         if let Some(transaction) = self.transaction.as_mut() {
-            transaction.undo.push(Undo {
-                collection: collection.to_string(),
-                key: key.to_string(),
-                previous: Some(previous),
-            });
+            transaction
+                .writes
+                .entry(collection.to_string())
+                .or_default()
+                .insert(key.to_string(), None);
             transaction.records.push(record);
-        } else {
-            self.append(&record)?;
+            return Ok(true);
         }
+        self.append(&record)?;
         self.remove_from_memory(collection, key);
         Ok(true)
     }
 
-    /// Starts a transaction. All writes are buffered until [MateoDB::commit].
+    /// Starts a snapshot-isolation transaction.
     ///
     /// # Errors
     ///
@@ -175,20 +196,46 @@ impl MateoDB {
         if self.transaction.is_some() {
             return Err(MateoDBError::TransactionAlreadyActive);
         }
-        self.transaction = Some(ActiveTransaction::default());
+        self.transaction = Some(ActiveTransaction {
+            snapshot: self.collections.clone(),
+            ..ActiveTransaction::default()
+        });
         Ok(())
     }
 
-    /// Durably writes every buffered change and closes the transaction.
+    /// Applies the buffered changes atomically and closes the transaction.
     ///
     /// # Errors
     ///
     /// Returns [MateoDBError::NoActiveTransaction] when no transaction is open,
-    /// or an I/O error if the WAL cannot be written.
+    /// [MateoDBError::Conflict] if a touched key changed since the snapshot, or
+    /// an I/O error if the WAL cannot be written.
     pub fn commit(&mut self) -> Result<()> {
-        let Some(transaction) = self.transaction.take() else {
+        let Some(transaction) = self.transaction.as_ref() else {
             return Err(MateoDBError::NoActiveTransaction);
         };
+
+        for (collection, entries) in &transaction.writes {
+            for key in entries.keys() {
+                let current = self
+                    .collections
+                    .get(collection)
+                    .and_then(|map| map.get(key));
+                let expected = transaction
+                    .snapshot
+                    .get(collection)
+                    .and_then(|map| map.get(key));
+                if current != expected {
+                    return Err(MateoDBError::Conflict {
+                        collection: collection.clone(),
+                        key: key.clone(),
+                    });
+                }
+            }
+        }
+
+        let transaction = self.transaction.take().expect("transaction checked above");
+
         if let Some(wal) = self.wal.as_mut() {
             let mut payload = serde_json::to_vec(&json!({ "op": "tx_begin" }))?;
             payload.push(b'\n');
@@ -201,6 +248,21 @@ impl MateoDB {
             wal.write_all(&payload)?;
             wal.sync_data()?;
         }
+
+        for (collection, entries) in transaction.writes {
+            self.invalidate_indexes(&collection);
+            for (key, value) in entries {
+                match value {
+                    Some(value) => {
+                        self.collections
+                            .entry(collection.clone())
+                            .or_default()
+                            .insert(key, value);
+                    }
+                    None => self.remove_from_memory(&collection, &key),
+                }
+            }
+        }
         Ok(())
     }
 
@@ -210,19 +272,8 @@ impl MateoDB {
     ///
     /// Returns [MateoDBError::NoActiveTransaction] when no transaction is open.
     pub fn rollback(&mut self) -> Result<()> {
-        let Some(transaction) = self.transaction.take() else {
+        if self.transaction.take().is_none() {
             return Err(MateoDBError::NoActiveTransaction);
-        };
-        for undo in transaction.undo.into_iter().rev() {
-            match undo.previous {
-                Some(value) => {
-                    self.collections
-                        .entry(undo.collection)
-                        .or_default()
-                        .insert(undo.key, value);
-                }
-                None => self.remove_from_memory(&undo.collection, &undo.key),
-            }
         }
         Ok(())
     }
@@ -233,30 +284,70 @@ impl MateoDB {
         self.transaction.is_some()
     }
 
-    /// Returns the sorted keys of a collection.
+    /// Returns the sorted keys of a collection, including transaction writes.
     #[must_use]
     pub fn keys(&self, collection: &str) -> Vec<String> {
-        let mut keys: Vec<String> = self
-            .collections
-            .get(collection)
-            .map(|entries| entries.keys().cloned().collect())
-            .unwrap_or_default();
+        let mut keys: Vec<String> = match &self.transaction {
+            Some(transaction) => {
+                let mut merged: HashSet<String> = transaction
+                    .snapshot
+                    .get(collection)
+                    .map(|entries| entries.keys().cloned().collect())
+                    .unwrap_or_default();
+                if let Some(writes) = transaction.writes.get(collection) {
+                    for (key, value) in writes {
+                        if value.is_some() {
+                            merged.insert(key.clone());
+                        } else {
+                            merged.remove(key);
+                        }
+                    }
+                }
+                merged.into_iter().collect()
+            }
+            None => self
+                .collections
+                .get(collection)
+                .map(|entries| entries.keys().cloned().collect())
+                .unwrap_or_default(),
+        };
         keys.sort();
         keys
     }
 
-    /// Returns the sorted entries of a collection.
+    /// Returns the sorted entries of a collection, including transaction writes.
     #[must_use]
     pub fn entries(&self, collection: &str) -> Vec<(&str, &Value)> {
-        let mut entries: Vec<(&str, &Value)> = self
-            .collections
-            .get(collection)
-            .map(|map| {
-                map.iter()
-                    .map(|(key, value)| (key.as_str(), value))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut merged: HashMap<&str, &Value> = HashMap::new();
+        match &self.transaction {
+            Some(transaction) => {
+                if let Some(snapshot) = transaction.snapshot.get(collection) {
+                    for (key, value) in snapshot {
+                        merged.insert(key.as_str(), value);
+                    }
+                }
+                if let Some(writes) = transaction.writes.get(collection) {
+                    for (key, value) in writes {
+                        match value {
+                            Some(value) => {
+                                merged.insert(key.as_str(), value);
+                            }
+                            None => {
+                                merged.remove(key.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Some(entries) = self.collections.get(collection) {
+                    for (key, value) in entries {
+                        merged.insert(key.as_str(), value);
+                    }
+                }
+            }
+        }
+        let mut entries: Vec<(&str, &Value)> = merged.into_iter().collect();
         entries.sort_by_key(|(key, _)| *key);
         entries
     }
@@ -264,7 +355,26 @@ impl MateoDB {
     /// Returns the number of documents in a collection.
     #[must_use]
     pub fn len(&self, collection: &str) -> usize {
-        self.collections.get(collection).map_or(0, HashMap::len)
+        match &self.transaction {
+            Some(transaction) => {
+                let mut visible: HashSet<&str> = transaction
+                    .snapshot
+                    .get(collection)
+                    .map(|entries| entries.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                if let Some(writes) = transaction.writes.get(collection) {
+                    for (key, value) in writes {
+                        if value.is_some() {
+                            visible.insert(key.as_str());
+                        } else {
+                            visible.remove(key.as_str());
+                        }
+                    }
+                }
+                visible.len()
+            }
+            None => self.collections.get(collection).map_or(0, HashMap::len),
+        }
     }
 
     /// Returns true when a collection has no documents.
@@ -276,7 +386,20 @@ impl MateoDB {
     /// Returns the sorted names of every non-empty collection.
     #[must_use]
     pub fn collections(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.collections.keys().cloned().collect();
+        let mut names: Vec<String> = match &self.transaction {
+            Some(transaction) => {
+                let mut merged: HashSet<String> = transaction.snapshot.keys().cloned().collect();
+                for collection in transaction.writes.keys() {
+                    if self.len(collection) > 0 {
+                        merged.insert(collection.clone());
+                    } else {
+                        merged.remove(collection);
+                    }
+                }
+                merged.into_iter().collect()
+            }
+            None => self.collections.keys().cloned().collect(),
+        };
         names.sort();
         names
     }
@@ -284,7 +407,10 @@ impl MateoDB {
     /// Returns the total number of documents across all collections.
     #[must_use]
     pub fn total_len(&self) -> usize {
-        self.collections.values().map(HashMap::len).sum()
+        self.collections()
+            .iter()
+            .map(|collection| self.len(collection))
+            .sum()
     }
 
     /// Forces pending WAL data to disk.
@@ -306,8 +432,8 @@ impl MateoDB {
     ///
     /// # Errors
     ///
-    /// Returns [MateoDBError] if the snapshot cannot be written or the WAL
-    /// cannot be reopened.
+    /// Returns [MateoDBError] if a transaction is open, or if the snapshot
+    /// cannot be written or the WAL cannot be reopened.
     pub fn compact(&mut self) -> Result<()> {
         if self.transaction.is_some() {
             return Err(MateoDBError::TransactionOpen);
@@ -338,6 +464,29 @@ impl MateoDB {
         let wal = OpenOptions::new().append(true).read(true).open(&wal_path)?;
         self.wal = Some(wal);
         Ok(())
+    }
+
+    /// Returns a cached secondary index for a collection column, building it
+    /// on first use.
+    pub fn ensure_index(&mut self, collection: &str, column: &str) -> &SecondaryIndex {
+        let cache_key = (collection.to_string(), column.to_string());
+        if !self.indexes.contains_key(&cache_key) {
+            let mut index = SecondaryIndex::new();
+            if let Some(rows) = self.collections.get(collection) {
+                for (key, row) in rows {
+                    index.insert(key.clone(), row, column);
+                }
+            }
+            self.indexes.insert(cache_key.clone(), index);
+        }
+        self.indexes
+            .get(&cache_key)
+            .expect("index was inserted above")
+    }
+
+    fn invalidate_indexes(&mut self, collection: &str) {
+        self.indexes
+            .retain(|(cached, _), _| cached.as_str() != collection);
     }
 
     fn append(&mut self, record: &Value) -> Result<()> {
@@ -505,6 +654,10 @@ mod tests {
             db.begin().unwrap();
             db.set("users", "1", json!("changed")).unwrap();
             db.set("users", "2", json!("new")).unwrap();
+            db.delete("users", "1").unwrap();
+            // Reads inside the transaction see its own writes.
+            assert_eq!(db.get("users", "1"), None);
+            assert_eq!(db.get("users", "2"), Some(&json!("new")));
             db.rollback().unwrap();
             assert_eq!(db.get("users", "1"), Some(&json!("original")));
             assert_eq!(db.get("users", "2"), None);
@@ -532,6 +685,22 @@ mod tests {
             Err(MateoDBError::TransactionAlreadyActive)
         ));
         db.commit().unwrap();
+    }
+
+    #[test]
+    fn commit_detects_write_conflict() {
+        let mut db = MateoDB::in_memory();
+        db.set("c", "k", json!(1)).unwrap();
+        db.begin().unwrap();
+        db.set("c", "k", json!(2)).unwrap();
+        // Simulate a concurrent writer modifying the committed state.
+        db.collections
+            .entry("c".to_string())
+            .or_default()
+            .insert("k".to_string(), json!(99));
+        assert!(matches!(db.commit(), Err(MateoDBError::Conflict { .. })));
+        db.rollback().unwrap();
+        assert_eq!(db.get("c", "k"), Some(&json!(99)));
     }
 
     #[test]

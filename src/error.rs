@@ -29,6 +29,20 @@ pub enum MateoDBError {
     NoActiveTransaction,
     /// The operation cannot run while a transaction is open.
     TransactionOpen,
+    /// The remote server returned an error response.
+    Remote {
+        /// HTTP status code.
+        status: u16,
+        /// Error message returned by the server.
+        message: String,
+    },
+    /// A key changed between the transaction snapshot and its commit.
+    Conflict {
+        /// Collection of the conflicting key.
+        collection: String,
+        /// Conflicting key.
+        key: String,
+    },
 }
 
 impl fmt::Display for MateoDBError {
@@ -53,6 +67,12 @@ impl fmt::Display for MateoDBError {
                     "cannot perform this operation while a transaction is open"
                 )
             }
+            Self::Conflict { collection, key } => {
+                write!(f, "write conflict on {collection}/{key}")
+            }
+            Self::Remote { status, message } => {
+                write!(f, "remote error {status}: {message}")
+            }
         }
     }
 }
@@ -65,7 +85,9 @@ impl std::error::Error for MateoDBError {
             Self::Corrupt { .. }
             | Self::TransactionAlreadyActive
             | Self::NoActiveTransaction
-            | Self::TransactionOpen => None,
+            | Self::TransactionOpen
+            | Self::Conflict { .. }
+            | Self::Remote { .. } => None,
         }
     }
 }

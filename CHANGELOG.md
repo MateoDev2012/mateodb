@@ -2,7 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
-## Unreleased
+## 0.2.5 - 2026-12-10
+
+### Added
+
+- Snapshot-isolation transactions with write-conflict detection (`Conflict` error).
+- SQL layer: `CREATE TABLE`, `INSERT`, `SELECT` (`WHERE`, `ORDER BY`, `LIMIT`),
+  `UPDATE` and `DELETE`.
+- B-tree secondary indexes and a query planner that uses them for simple
+  comparisons, falling back to a scan otherwise.
+- `POST /v1/sql` endpoint on the HTTP server.
+- `Client` for the HTTP server, with `get`, `put`, `delete`, `keys`,
+  `collections`, `sql` and `health`.
+- Server hardening: connection limit, read/write timeouts and a maximum request
+  body size.
+- `examples/bench.rs` micro-benchmark.
+
 
 ### Added
 

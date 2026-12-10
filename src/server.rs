@@ -16,12 +16,18 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use crate::error::Result;
 use crate::store::MateoDB;
+
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CONNECTIONS: usize = 256;
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Configuration for the HTTP server.
 #[derive(Debug, Clone)]
@@ -60,15 +66,38 @@ pub fn run(config: ServerConfig) -> Result<()> {
         println!("Authentication: bearer token enabled");
     }
 
+    serve(listener, engine, config.token)
+}
+
+/// Serves requests on an already bound listener.
+///
+/// # Errors
+///
+/// Returns an error only if the listener fails permanently; per-connection
+/// errors are logged and ignored.
+pub fn serve(
+    listener: TcpListener,
+    engine: Arc<RwLock<MateoDB>>,
+    token: Option<String>,
+) -> Result<()> {
+    let connections = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
-            Ok(stream) => {
+            Ok(mut stream) => {
+                if connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    connections.fetch_sub(1, Ordering::SeqCst);
+                    let response = Response::error(503, "server busy");
+                    let _ = write_response(&mut stream, &response);
+                    continue;
+                }
                 let engine = Arc::clone(&engine);
-                let token = config.token.clone();
+                let token = token.clone();
+                let connections = Arc::clone(&connections);
                 std::thread::spawn(move || {
                     if let Err(err) = handle_connection(stream, &engine, token.as_deref()) {
                         eprintln!("connection error: {err}");
                     }
+                    connections.fetch_sub(1, Ordering::SeqCst);
                 });
             }
             Err(err) => eprintln!("failed to accept connection: {err}"),
@@ -171,6 +200,20 @@ pub fn handle_request(
                 Err(err) => Response::error(500, &err.to_string()),
             }
         }
+        ("POST", [v1, sql]) if v1 == "v1" && sql == "sql" => {
+            let payload: Value = match serde_json::from_slice(&request.body) {
+                Ok(value) => value,
+                Err(err) => return Response::error(400, &format!("invalid JSON: {err}")),
+            };
+            let Some(query) = payload.get("query").and_then(Value::as_str) else {
+                return Response::error(400, "missing query field");
+            };
+            let mut db = engine.write().unwrap_or_else(|err| err.into_inner());
+            match crate::sql::execute(&mut db, query) {
+                Ok(result) => Response::json(200, result.to_json()),
+                Err(err) => Response::json(400, json!({ "error": err.to_string() })),
+            }
+        }
         ("DELETE", [v1, collection, key]) if v1 == "v1" => {
             let mut db = engine.write().unwrap_or_else(|err| err.into_inner());
             match db.delete(collection, key) {
@@ -187,6 +230,8 @@ fn handle_connection(
     engine: &RwLock<MateoDB>,
     token: Option<&str>,
 ) -> Result<()> {
+    stream.set_read_timeout(Some(CONNECTION_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECTION_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
 
@@ -217,6 +262,10 @@ fn handle_connection(
         .get("content-length")
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
+    if length > MAX_BODY_BYTES {
+        let response = Response::error(413, "request body too large");
+        return write_response(&mut writer, &response);
+    }
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body)?;
 
@@ -236,7 +285,9 @@ fn write_response(stream: &mut TcpStream, response: &Response) -> Result<()> {
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        413 => "Payload Too Large",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Unknown",
     };
     write!(
@@ -333,6 +384,38 @@ mod tests {
             .insert("authorization".to_string(), "Bearer secret".to_string());
         let response = handle_request(&engine, Some("secret"), &authorized);
         assert_eq!(response.status, 200);
+    }
+
+    #[test]
+    fn sql_endpoint() {
+        let engine = RwLock::new(MateoDB::in_memory());
+
+        let create = request(
+            "POST",
+            "/v1/sql",
+            r#"{"query":"CREATE TABLE users (id, name)"}"#,
+        );
+        assert_eq!(handle_request(&engine, None, &create).status, 200);
+
+        let insert = request(
+            "POST",
+            "/v1/sql",
+            r#"{"query":"INSERT INTO users (id, name) VALUES ('1', 'Mateo')"}"#,
+        );
+        assert_eq!(handle_request(&engine, None, &insert).status, 200);
+
+        let select = request(
+            "POST",
+            "/v1/sql",
+            r#"{"query":"SELECT name FROM users WHERE id = '1'"}"#,
+        );
+        let response = handle_request(&engine, None, &select);
+        assert_eq!(response.status, 200);
+        let value: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(value, json!({ "rows": [{ "name": "Mateo" }] }));
+
+        let invalid = request("POST", "/v1/sql", r#"{"query":"SELEC nope"}"#);
+        assert_eq!(handle_request(&engine, None, &invalid).status, 400);
     }
 
     #[test]

@@ -22,6 +22,10 @@ Highlights:
 - **Snapshots**: `compact()` folds the log into a snapshot and truncates the WAL.
 - **JSON documents**: values are arbitrary JSON, organised in collections.
 - **HTTP/JSON server**: optional bearer-token authentication.
+- **Transactions**: snapshot isolation with write-conflict detection.
+- **SQL**: CREATE, INSERT, SELECT, UPDATE and DELETE over collections.
+- **Secondary indexes**: automatic B-tree indexes for SQL filters.
+- **Rust client**: `Client` for the HTTP server.
 - **Thread-safe**: designed to be shared behind a read-write lock.
 - **Zero unsafe code** and no external services required.
 
@@ -92,7 +96,49 @@ The WAL frames each transaction between `tx_begin` and `tx_commit` records, so a
 crash in the middle never leaves a half-applied transaction: on the next open,
 unterminated transactions are ignored.
 
-## HTTP server
+## SQL
+
+MateoDB ships a small SQL layer over collections:
+
+```rust
+use mateodb::MateoDB;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut db = MateoDB::open("./data")?;
+    db.execute("CREATE TABLE users (id, name, age)")?;
+    db.execute("INSERT INTO users (id, name, age) VALUES ('1', 'Mateo', 20)")?;
+
+    let result = db.execute(
+        "SELECT name, age FROM users WHERE age >= 18 ORDER BY age DESC LIMIT 10",
+    )?;
+    println!("{result:?}");
+
+    db.execute("UPDATE users SET age = 21 WHERE id = '1'")?;
+    db.execute("DELETE FROM users WHERE age < 18")?;
+    Ok(())
+}
+```
+
+Supported: `CREATE TABLE`, `INSERT INTO ... VALUES`, `SELECT` with
+`WHERE`/`AND`/`OR`, `ORDER BY`, `LIMIT`, `UPDATE ... SET` and `DELETE FROM`.
+Filters on a single indexed column are answered through a B-tree index; more
+complex filters fall back to a scan.
+
+## Rust client
+
+```rust
+use mateodb::Client;
+use serde_json::json;
+
+fn main() -> mateodb::Result<()> {
+    let client = Client::new("127.0.0.1:7700").with_token("secret");
+    client.put("users", "1", &json!({ "name": "Mateo" }))?;
+    let user = client.get("users", "1")?;
+    let rows = client.sql("SELECT * FROM users")?;
+    println!("{user} {rows}");
+    Ok(())
+}
+```
 
 ## HTTP server
 
@@ -118,6 +164,7 @@ cargo run --bin mateodb-server -- --data ./data --addr 127.0.0.1:7700 --token se
 | `GET` | `/v1/{collection}/{key}` | Read a document |
 | `PUT` | `/v1/{collection}/{key}` | Write a JSON document |
 | `DELETE` | `/v1/{collection}/{key}` | Delete a document |
+| `POST` | `/v1/sql` | Run one SQL statement (`{"query": "..."}`) |
 
 When a token is configured, every request must include
 `Authorization: Bearer <token>`.
@@ -168,6 +215,7 @@ A Rust example is included: `cargo run --example discord_bot`.
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo run --release --example bench
 ```
 
 ## License
