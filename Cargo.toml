@@ -1,0 +1,12 @@
+[package]
+name = "mateodb"
+version = "0.1.0"
+edition = "2021"
+description = "A fast, modern, embeddable key-value database engine written in Rust."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/MateoDev2012/mateodb"
+readme = "README.md"
+keywords = ["database", "storage", "engine", "nosql", "kv"]
+categories = ["database-implementations"]
+
+[dependencies]

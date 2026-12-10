@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target
+
+# Cargo lockfile (this is a library crate)
+Cargo.lock
+
+# Environment and credentials
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+secrets.toml
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
