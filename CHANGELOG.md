@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Added
+
+- Transactions: `begin`, `commit`, `rollback` and `in_transaction`.
+- Atomic WAL framing (`tx_begin` / `tx_commit`) with crash-safe replay.
+- New errors: `TransactionAlreadyActive`, `NoActiveTransaction` and `TransactionOpen`.
+
 ## 0.2.0 - 2026-12-10
 
 ### Added

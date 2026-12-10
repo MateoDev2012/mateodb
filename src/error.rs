@@ -23,6 +23,12 @@ pub enum MateoDBError {
         /// Human readable explanation.
         message: String,
     },
+    /// A transaction is already open.
+    TransactionAlreadyActive,
+    /// No transaction is open.
+    NoActiveTransaction,
+    /// The operation cannot run while a transaction is open.
+    TransactionOpen,
 }
 
 impl fmt::Display for MateoDBError {
@@ -39,6 +45,14 @@ impl fmt::Display for MateoDBError {
                 "corrupt WAL at {} line {line}: {message}",
                 path.display()
             ),
+            Self::TransactionAlreadyActive => write!(f, "a transaction is already active"),
+            Self::NoActiveTransaction => write!(f, "no active transaction"),
+            Self::TransactionOpen => {
+                write!(
+                    f,
+                    "cannot perform this operation while a transaction is open"
+                )
+            }
         }
     }
 }
@@ -48,7 +62,10 @@ impl std::error::Error for MateoDBError {
         match self {
             Self::Io(err) => Some(err),
             Self::Json(err) => Some(err),
-            Self::Corrupt { .. } => None,
+            Self::Corrupt { .. }
+            | Self::TransactionAlreadyActive
+            | Self::NoActiveTransaction
+            | Self::TransactionOpen => None,
         }
     }
 }

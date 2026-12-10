@@ -21,6 +21,17 @@
 //!     db.delete("users", "1").unwrap();
 //!     assert!(db.is_empty("users"));
 //!
+//! # Transactions
+//!
+//!     use mateodb::MateoDB;
+//!     use serde_json::json;
+//!
+//!     let mut db = MateoDB::in_memory();
+//!     db.begin().unwrap();
+//!     db.set("users", "1", json!({"name": "Mateo"})).unwrap();
+//!     db.rollback().unwrap();
+//!     assert_eq!(db.get("users", "1"), None);
+//!
 //! # Running the server
 //!
 //! Start the mateodb-server binary with the --data, --addr and --token flags,

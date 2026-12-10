@@ -34,6 +34,20 @@ pub struct MateoDB {
     path: Option<PathBuf>,
     collections: HashMap<String, HashMap<String, Value>>,
     wal: Option<File>,
+    transaction: Option<ActiveTransaction>,
+}
+
+#[derive(Debug)]
+struct Undo {
+    collection: String,
+    key: String,
+    previous: Option<Value>,
+}
+
+#[derive(Debug, Default)]
+struct ActiveTransaction {
+    undo: Vec<Undo>,
+    records: Vec<Value>,
 }
 
 impl MateoDB {
@@ -80,6 +94,7 @@ impl MateoDB {
             path: Some(path),
             collections,
             wal: Some(wal),
+            transaction: None,
         };
         db.replay()?;
         Ok(db)
@@ -105,7 +120,17 @@ impl MateoDB {
             "key": key,
             "value": value.clone(),
         });
-        self.append(&record)?;
+        let previous = self.get(collection, key).cloned();
+        if let Some(transaction) = self.transaction.as_mut() {
+            transaction.undo.push(Undo {
+                collection: collection.to_string(),
+                key: key.to_string(),
+                previous,
+            });
+            transaction.records.push(record);
+        } else {
+            self.append(&record)?;
+        }
         self.collections
             .entry(collection.to_string())
             .or_default()
@@ -119,17 +144,93 @@ impl MateoDB {
     ///
     /// Returns [MateoDBError] if the deletion cannot be written to the WAL.
     pub fn delete(&mut self, collection: &str, key: &str) -> Result<bool> {
-        if self.get(collection, key).is_none() {
+        let Some(previous) = self.get(collection, key).cloned() else {
             return Ok(false);
-        }
+        };
         let record = json!({
             "op": "delete",
             "collection": collection,
             "key": key,
         });
-        self.append(&record)?;
+        if let Some(transaction) = self.transaction.as_mut() {
+            transaction.undo.push(Undo {
+                collection: collection.to_string(),
+                key: key.to_string(),
+                previous: Some(previous),
+            });
+            transaction.records.push(record);
+        } else {
+            self.append(&record)?;
+        }
         self.remove_from_memory(collection, key);
         Ok(true)
+    }
+
+    /// Starts a transaction. All writes are buffered until [MateoDB::commit].
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError::TransactionAlreadyActive] if one is already open.
+    pub fn begin(&mut self) -> Result<()> {
+        if self.transaction.is_some() {
+            return Err(MateoDBError::TransactionAlreadyActive);
+        }
+        self.transaction = Some(ActiveTransaction::default());
+        Ok(())
+    }
+
+    /// Durably writes every buffered change and closes the transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError::NoActiveTransaction] when no transaction is open,
+    /// or an I/O error if the WAL cannot be written.
+    pub fn commit(&mut self) -> Result<()> {
+        let Some(transaction) = self.transaction.take() else {
+            return Err(MateoDBError::NoActiveTransaction);
+        };
+        if let Some(wal) = self.wal.as_mut() {
+            let mut payload = serde_json::to_vec(&json!({ "op": "tx_begin" }))?;
+            payload.push(b'\n');
+            for record in &transaction.records {
+                payload.extend_from_slice(&serde_json::to_vec(record)?);
+                payload.push(b'\n');
+            }
+            payload.extend_from_slice(&serde_json::to_vec(&json!({ "op": "tx_commit" }))?);
+            payload.push(b'\n');
+            wal.write_all(&payload)?;
+            wal.sync_data()?;
+        }
+        Ok(())
+    }
+
+    /// Discards every change made since [MateoDB::begin].
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError::NoActiveTransaction] when no transaction is open.
+    pub fn rollback(&mut self) -> Result<()> {
+        let Some(transaction) = self.transaction.take() else {
+            return Err(MateoDBError::NoActiveTransaction);
+        };
+        for undo in transaction.undo.into_iter().rev() {
+            match undo.previous {
+                Some(value) => {
+                    self.collections
+                        .entry(undo.collection)
+                        .or_default()
+                        .insert(undo.key, value);
+                }
+                None => self.remove_from_memory(&undo.collection, &undo.key),
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns true while a transaction is open.
+    #[must_use]
+    pub fn in_transaction(&self) -> bool {
+        self.transaction.is_some()
     }
 
     /// Returns the sorted keys of a collection.
@@ -208,6 +309,9 @@ impl MateoDB {
     /// Returns [MateoDBError] if the snapshot cannot be written or the WAL
     /// cannot be reopened.
     pub fn compact(&mut self) -> Result<()> {
+        if self.transaction.is_some() {
+            return Err(MateoDBError::TransactionOpen);
+        }
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
@@ -253,6 +357,9 @@ impl MateoDB {
         let wal_path = path.join(WAL_FILE);
         let file = File::open(&wal_path)?;
         let reader = BufReader::new(file);
+        // Records between tx_begin and tx_commit are applied atomically. An
+        // unterminated transaction at the end of the log is discarded.
+        let mut pending: Option<Vec<Value>> = None;
         for (index, line) in reader.lines().enumerate() {
             let line = line?;
             if line.trim().is_empty() {
@@ -264,7 +371,20 @@ impl MateoDB {
                     line: index + 1,
                     message: err.to_string(),
                 })?;
-            self.apply_record(&record);
+            match record.get("op").and_then(Value::as_str) {
+                Some("tx_begin") => pending = Some(Vec::new()),
+                Some("tx_commit") => {
+                    if let Some(records) = pending.take() {
+                        for record in records {
+                            self.apply_record(&record);
+                        }
+                    }
+                }
+                _ => match pending.as_mut() {
+                    Some(records) => records.push(record),
+                    None => self.apply_record(&record),
+                },
+            }
         }
         Ok(())
     }
@@ -358,6 +478,79 @@ mod tests {
         assert_eq!(db.get("c", "k"), Some(&json!(1)));
         assert_eq!(db.get("c", "k2"), Some(&json!(2)));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transaction_commit_persists() {
+        let dir = temp_dir("tx-commit");
+        {
+            let mut db = MateoDB::open(&dir).unwrap();
+            db.begin().unwrap();
+            db.set("users", "1", json!({"name": "Mateo"})).unwrap();
+            assert!(db.in_transaction());
+            db.commit().unwrap();
+            assert!(!db.in_transaction());
+        }
+        let db = MateoDB::open(&dir).unwrap();
+        assert_eq!(db.get("users", "1"), Some(&json!({"name": "Mateo"})));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_restores_previous_state() {
+        let dir = temp_dir("tx-rollback");
+        {
+            let mut db = MateoDB::open(&dir).unwrap();
+            db.set("users", "1", json!("original")).unwrap();
+            db.begin().unwrap();
+            db.set("users", "1", json!("changed")).unwrap();
+            db.set("users", "2", json!("new")).unwrap();
+            db.rollback().unwrap();
+            assert_eq!(db.get("users", "1"), Some(&json!("original")));
+            assert_eq!(db.get("users", "2"), None);
+        }
+        let db = MateoDB::open(&dir).unwrap();
+        assert_eq!(db.get("users", "1"), Some(&json!("original")));
+        assert_eq!(db.get("users", "2"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transaction_state_errors() {
+        let mut db = MateoDB::in_memory();
+        assert!(matches!(
+            db.commit(),
+            Err(MateoDBError::NoActiveTransaction)
+        ));
+        assert!(matches!(
+            db.rollback(),
+            Err(MateoDBError::NoActiveTransaction)
+        ));
+        db.begin().unwrap();
+        assert!(matches!(
+            db.begin(),
+            Err(MateoDBError::TransactionAlreadyActive)
+        ));
+        db.commit().unwrap();
+    }
+
+    #[test]
+    fn incomplete_transaction_is_ignored_on_replay() {
+        let dir = temp_dir("tx-incomplete");
+        fs::create_dir_all(&dir).unwrap();
+        let wal = "{\"op\":\"tx_begin\"}\n{\"op\":\"set\",\"collection\":\"c\",\"key\":\"k\",\"value\":1}\n";
+        fs::write(dir.join(WAL_FILE), wal).unwrap();
+        let db = MateoDB::open(&dir).unwrap();
+        assert_eq!(db.get("c", "k"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_is_rejected_inside_transaction() {
+        let mut db = MateoDB::in_memory();
+        db.begin().unwrap();
+        assert!(matches!(db.compact(), Err(MateoDBError::TransactionOpen)));
+        db.rollback().unwrap();
     }
 
     #[test]

@@ -71,6 +71,29 @@ fn main() -> mateodb::Result<()> {
 
 Need something ephemeral? Use `MateoDB::in_memory()`.
 
+## Transactions
+
+Writes can be grouped in a transaction. Nothing reaches the WAL until you commit,
+and `rollback()` restores the previous state:
+
+```rust
+db.begin()?;
+db.set("users", "1", json!({ "balance": 50 }))?;
+db.delete("users", "2")?;
+
+if everything_ok {
+    db.commit()?;    // durably written as one atomic block
+} else {
+    db.rollback()?;  // discarded
+}
+```
+
+The WAL frames each transaction between `tx_begin` and `tx_commit` records, so a
+crash in the middle never leaves a half-applied transaction: on the next open,
+unterminated transactions are ignored.
+
+## HTTP server
+
 ## HTTP server
 
 The crate ships the `mateodb-server` binary:
