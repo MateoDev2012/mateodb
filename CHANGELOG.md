@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+## 0.2.0 - 2026-12-10
+
+### Added
+
+- Durable storage backed by a write-ahead log and JSON snapshots.
+- `MateoDB::open`, `flush` and `compact`.
+- Collections of JSON documents with `keys`, `entries`, `collections` and `total_len`.
+- HTTP/JSON server binary (`mateodb-server`) with optional bearer-token authentication.
+- Typed error handling through `MateoDBError` and `Result`.
+- MIT and Apache-2.0 license files, CI workflow, Dockerfile and examples.
+
+### Changed
+
+- **Breaking:** `MateoDB` is now organised in collections; `set`, `get` and `delete`
+  take a collection name and a key, and values are `serde_json::Value`.
+- `MateoDB::in_memory` replaces the previous in-memory-only struct.
+
+## 0.1.0
+
+- Initial in-memory key-value store.

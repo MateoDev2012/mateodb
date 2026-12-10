@@ -1,0 +1,372 @@
+//! Durable storage engine backed by a write-ahead log and snapshots.
+//!
+//! Every mutation is appended to wal.log and fsynced before it is applied
+//! in memory, so committed data survives crashes. [MateoDB::compact] folds
+//! the log into snapshot.json and truncates the WAL.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use crate::error::{MateoDBError, Result};
+
+const SNAPSHOT_FILE: &str = "snapshot.json";
+const WAL_FILE: &str = "wal.log";
+
+/// A durable, JSON-document key-value store organised in collections.
+///
+/// Each collection behaves like a table of documents keyed by a string.
+/// Values are arbitrary JSON values.
+///
+/// # Example
+///
+///     use mateodb::MateoDB;
+///     use serde_json::json;
+///
+///     let mut db = MateoDB::in_memory();
+///     db.set("users", "1", json!({"name": "Mateo"})).unwrap();
+///     assert_eq!(db.get("users", "1"), Some(&json!({"name": "Mateo"})));
+#[derive(Debug, Default)]
+pub struct MateoDB {
+    path: Option<PathBuf>,
+    collections: HashMap<String, HashMap<String, Value>>,
+    wal: Option<File>,
+}
+
+impl MateoDB {
+    /// Creates a store that lives only in memory (nothing is persisted).
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self::default()
+    }
+
+    /// Opens (or creates) a durable store in the directory path.
+    ///
+    /// The snapshot is loaded first and then every record in the
+    /// write-ahead log is replayed on top of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError] when the directory cannot be created, a file
+    /// cannot be read, or the WAL contains a corrupted record.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        fs::create_dir_all(&path)?;
+
+        let snapshot_path = path.join(SNAPSHOT_FILE);
+        let collections = if snapshot_path.exists() {
+            let raw = fs::read_to_string(&snapshot_path)?;
+            if raw.trim().is_empty() {
+                HashMap::new()
+            } else {
+                let value: Value = serde_json::from_str(&raw)?;
+                parse_snapshot(value)?
+            }
+        } else {
+            HashMap::new()
+        };
+
+        let wal_path = path.join(WAL_FILE);
+        let wal = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(&wal_path)?;
+
+        let mut db = Self {
+            path: Some(path),
+            collections,
+            wal: Some(wal),
+        };
+        db.replay()?;
+        Ok(db)
+    }
+
+    /// Returns the value stored at collection/key, if any.
+    #[must_use]
+    pub fn get(&self, collection: &str, key: &str) -> Option<&Value> {
+        self.collections
+            .get(collection)
+            .and_then(|entries| entries.get(key))
+    }
+
+    /// Inserts or replaces a value and durably appends the change to the WAL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError] if the record cannot be written or synced.
+    pub fn set(&mut self, collection: &str, key: &str, value: Value) -> Result<()> {
+        let record = json!({
+            "op": "set",
+            "collection": collection,
+            "key": key,
+            "value": value.clone(),
+        });
+        self.append(&record)?;
+        self.collections
+            .entry(collection.to_string())
+            .or_default()
+            .insert(key.to_string(), value);
+        Ok(())
+    }
+
+    /// Removes a key, returning true when it existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError] if the deletion cannot be written to the WAL.
+    pub fn delete(&mut self, collection: &str, key: &str) -> Result<bool> {
+        if self.get(collection, key).is_none() {
+            return Ok(false);
+        }
+        let record = json!({
+            "op": "delete",
+            "collection": collection,
+            "key": key,
+        });
+        self.append(&record)?;
+        self.remove_from_memory(collection, key);
+        Ok(true)
+    }
+
+    /// Returns the sorted keys of a collection.
+    #[must_use]
+    pub fn keys(&self, collection: &str) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .collections
+            .get(collection)
+            .map(|entries| entries.keys().cloned().collect())
+            .unwrap_or_default();
+        keys.sort();
+        keys
+    }
+
+    /// Returns the sorted entries of a collection.
+    #[must_use]
+    pub fn entries(&self, collection: &str) -> Vec<(&str, &Value)> {
+        let mut entries: Vec<(&str, &Value)> = self
+            .collections
+            .get(collection)
+            .map(|map| {
+                map.iter()
+                    .map(|(key, value)| (key.as_str(), value))
+                    .collect()
+            })
+            .unwrap_or_default();
+        entries.sort_by_key(|(key, _)| *key);
+        entries
+    }
+
+    /// Returns the number of documents in a collection.
+    #[must_use]
+    pub fn len(&self, collection: &str) -> usize {
+        self.collections.get(collection).map_or(0, HashMap::len)
+    }
+
+    /// Returns true when a collection has no documents.
+    #[must_use]
+    pub fn is_empty(&self, collection: &str) -> bool {
+        self.len(collection) == 0
+    }
+
+    /// Returns the sorted names of every non-empty collection.
+    #[must_use]
+    pub fn collections(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.collections.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Returns the total number of documents across all collections.
+    #[must_use]
+    pub fn total_len(&self) -> usize {
+        self.collections.values().map(HashMap::len).sum()
+    }
+
+    /// Forces pending WAL data to disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError] if the file cannot be flushed or synced.
+    pub fn flush(&mut self) -> Result<()> {
+        if let Some(wal) = self.wal.as_mut() {
+            wal.flush()?;
+            wal.sync_data()?;
+        }
+        Ok(())
+    }
+
+    /// Writes a snapshot of the current state and truncates the WAL.
+    ///
+    /// Useful to keep startup fast once the log has grown large.
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError] if the snapshot cannot be written or the WAL
+    /// cannot be reopened.
+    pub fn compact(&mut self) -> Result<()> {
+        let Some(path) = self.path.clone() else {
+            return Ok(());
+        };
+
+        let snapshot_path = path.join(SNAPSHOT_FILE);
+        let tmp_path = path.join(format!("{SNAPSHOT_FILE}.tmp"));
+        let snapshot = json!({ "collections": self.collections });
+        {
+            let mut file = File::create(&tmp_path)?;
+            serde_json::to_writer(&mut file, &snapshot)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp_path, &snapshot_path)?;
+
+        let wal_path = path.join(WAL_FILE);
+        self.wal = None;
+        {
+            let _truncate = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&wal_path)?;
+        }
+        let wal = OpenOptions::new().append(true).read(true).open(&wal_path)?;
+        self.wal = Some(wal);
+        Ok(())
+    }
+
+    fn append(&mut self, record: &Value) -> Result<()> {
+        if let Some(wal) = self.wal.as_mut() {
+            let mut line = serde_json::to_vec(record)?;
+            line.push(b'\n');
+            wal.write_all(&line)?;
+            wal.sync_data()?;
+        }
+        Ok(())
+    }
+
+    fn replay(&mut self) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let wal_path = path.join(WAL_FILE);
+        let file = File::open(&wal_path)?;
+        let reader = BufReader::new(file);
+        for (index, line) in reader.lines().enumerate() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record: Value =
+                serde_json::from_str(&line).map_err(|err| MateoDBError::Corrupt {
+                    path: wal_path.clone(),
+                    line: index + 1,
+                    message: err.to_string(),
+                })?;
+            self.apply_record(&record);
+        }
+        Ok(())
+    }
+
+    fn apply_record(&mut self, record: &Value) {
+        let Some(op) = record.get("op").and_then(Value::as_str) else {
+            return;
+        };
+        let (Some(collection), Some(key)) = (
+            record.get("collection").and_then(Value::as_str),
+            record.get("key").and_then(Value::as_str),
+        ) else {
+            return;
+        };
+        match op {
+            "set" => {
+                if let Some(value) = record.get("value") {
+                    self.collections
+                        .entry(collection.to_string())
+                        .or_default()
+                        .insert(key.to_string(), value.clone());
+                }
+            }
+            "delete" => self.remove_from_memory(collection, key),
+            _ => {}
+        }
+    }
+
+    fn remove_from_memory(&mut self, collection: &str, key: &str) {
+        let empty = if let Some(entries) = self.collections.get_mut(collection) {
+            entries.remove(key);
+            entries.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.collections.remove(collection);
+        }
+    }
+}
+
+fn parse_snapshot(value: Value) -> Result<HashMap<String, HashMap<String, Value>>> {
+    let collections = value
+        .get("collections")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    Ok(serde_json::from_value(collections)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "mateodb-test-{name}-{}-{unique}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn persists_across_reopen() {
+        let dir = temp_dir("persist");
+        {
+            let mut db = MateoDB::open(&dir).unwrap();
+            db.set("users", "1", json!({"name": "Mateo"})).unwrap();
+            db.set("users", "2", json!({"name": "Ada"})).unwrap();
+            db.delete("users", "2").unwrap();
+        }
+        let db = MateoDB::open(&dir).unwrap();
+        assert_eq!(db.get("users", "1"), Some(&json!({"name": "Mateo"})));
+        assert_eq!(db.get("users", "2"), None);
+        assert_eq!(db.len("users"), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_keeps_data_and_replays_new_writes() {
+        let dir = temp_dir("compact");
+        let mut db = MateoDB::open(&dir).unwrap();
+        db.set("c", "k", json!(1)).unwrap();
+        db.compact().unwrap();
+        db.set("c", "k2", json!(2)).unwrap();
+        drop(db);
+        let db = MateoDB::open(&dir).unwrap();
+        assert_eq!(db.get("c", "k"), Some(&json!(1)));
+        assert_eq!(db.get("c", "k2"), Some(&json!(2)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_memory_store_works() {
+        let mut db = MateoDB::in_memory();
+        db.set("c", "k", json!("v")).unwrap();
+        assert_eq!(db.get("c", "k"), Some(&json!("v")));
+        assert!(db.delete("c", "k").unwrap());
+        assert!(!db.delete("c", "k").unwrap());
+        assert!(db.is_empty("c"));
+    }
+}

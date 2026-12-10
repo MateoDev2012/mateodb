@@ -4,6 +4,10 @@
 # Cargo lockfile (this is a library crate)
 Cargo.lock
 
+# Local database data
+/mateodb-data
+/data
+
 # Environment and credentials
 .env
 .env.*
