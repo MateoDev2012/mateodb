@@ -333,6 +333,11 @@ enum Statement {
         column: String,
         value: Option<Value>,
     },
+    AlterColumnNotNull {
+        table: String,
+        column: String,
+        not_null: bool,
+    },
     ShowTables,
     ShowIndexes,
     ShowViews,
@@ -1151,20 +1156,36 @@ impl Parser {
             self.eat_keyword("COLUMN");
             let column = self.ident()?;
             if self.eat_keyword("SET") {
-                self.expect_keyword("DEFAULT")?;
-                let value = self.literal()?;
-                return Ok(Statement::AlterColumnDefault {
+                if self.eat_keyword("DEFAULT") {
+                    let value = self.literal()?;
+                    return Ok(Statement::AlterColumnDefault {
+                        table,
+                        column,
+                        value: Some(value),
+                    });
+                }
+                self.expect_keyword("NOT")?;
+                self.expect_keyword("NULL")?;
+                return Ok(Statement::AlterColumnNotNull {
                     table,
                     column,
-                    value: Some(value),
+                    not_null: true,
                 });
             }
             self.expect_keyword("DROP")?;
-            self.expect_keyword("DEFAULT")?;
-            return Ok(Statement::AlterColumnDefault {
+            if self.eat_keyword("DEFAULT") {
+                return Ok(Statement::AlterColumnDefault {
+                    table,
+                    column,
+                    value: None,
+                });
+            }
+            self.expect_keyword("NOT")?;
+            self.expect_keyword("NULL")?;
+            return Ok(Statement::AlterColumnNotNull {
                 table,
                 column,
-                value: None,
+                not_null: false,
             });
         }
         if self.eat_keyword("RENAME") {
@@ -2392,6 +2413,36 @@ fn show_tables(db: &MateoDB) -> Result<QueryResult, SqlError> {
     Ok(QueryResult::Rows(rows))
 }
 
+fn alter_column_not_null(
+    db: &mut MateoDB,
+    table: &str,
+    column: &str,
+    not_null: bool,
+) -> Result<QueryResult, SqlError> {
+    let mut schema = load_schema(db, table)?;
+    if not_null {
+        for (key, row) in db.entries(table) {
+            if row.get(column).is_none_or(Value::is_null) {
+                return Err(SqlError::Execution(format!(
+                    "cannot SET NOT NULL: row {key} has no value for {column}"
+                )));
+            }
+        }
+    }
+    let Some(definition) = schema
+        .columns
+        .iter_mut()
+        .find(|definition| definition.name == column)
+    else {
+        return Err(SqlError::Execution(format!(
+            "column {column} does not exist in {table}"
+        )));
+    };
+    definition.not_null = not_null;
+    db.set(SCHEMA_COLLECTION, table, schema.to_json())?;
+    Ok(QueryResult::Ok)
+}
+
 fn show_indexes(db: &MateoDB) -> Result<QueryResult, SqlError> {
     let rows: Vec<Value> = db
         .entries(INDEX_COLLECTION)
@@ -2687,6 +2738,11 @@ fn run_with(
             column,
             value,
         } => alter_column_default(db, &table, &column, value),
+        Statement::AlterColumnNotNull {
+            table,
+            column,
+            not_null,
+        } => alter_column_not_null(db, &table, &column, not_null),
         Statement::CreateTableAs { name, query } => {
             if db.get(SCHEMA_COLLECTION, &name).is_some() {
                 return Err(SqlError::Execution(format!("table {name} already exists")));
@@ -5165,6 +5221,26 @@ mod tests {
             QueryResult::Rows(rows) => assert_eq!(rows[0]["view"], json!("adults")),
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn alter_column_not_null() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE t (id, v)").unwrap();
+        db.execute("INSERT INTO t (id, v) VALUES ('1', null)")
+            .unwrap();
+        assert!(matches!(
+            db.execute("ALTER TABLE t ALTER COLUMN v SET NOT NULL"),
+            Err(SqlError::Execution(_))
+        ));
+        db.execute("UPDATE t SET v = 1 WHERE id = '1'").unwrap();
+        db.execute("ALTER TABLE t ALTER COLUMN v SET NOT NULL")
+            .unwrap();
+        db.execute("ALTER TABLE t ALTER COLUMN v DROP NOT NULL")
+            .unwrap();
+        db.execute("INSERT INTO t (id, v) VALUES ('2', null)")
+            .unwrap();
+        assert_eq!(db.len("t"), 2);
     }
 
     #[test]

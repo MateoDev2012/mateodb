@@ -34,6 +34,7 @@ All notable changes to this project are documented in this file.
 - Multi-row `INSERT ... VALUES (...), (...)`.
 - SQL `VACUUM` (checkpoints the WAL into a snapshot).
 - `SHOW INDEXES` and `SHOW VIEWS`.
+- `ALTER TABLE ... ALTER COLUMN ... SET/DROP NOT NULL`.
 - Table aliases and aggregate `FILTER (WHERE ...)`.
 - `UPDATE ... FROM`, `DELETE ... USING` and column-to-column comparisons in
   `WHERE`.
