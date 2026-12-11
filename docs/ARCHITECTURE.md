@@ -515,6 +515,26 @@ writes, and that only one transaction exists at a time. The gate also owns the
 `Metrics` counters (requests, errors, SQL queries, open transactions) exposed
 at `/metrics`.
 
+### 5.5 PostgreSQL wire protocol (`src/pgwire.rs`)
+
+When the server is started with `--pg-addr`, a second listener speaks the
+PostgreSQL simple query protocol:
+
+- Startup: `SSLRequest` / `GSSENCRequest` are declined with `N`,
+  `CancelRequest` closes the connection, and protocol 3.0 is answered with
+  `AuthenticationOk` (or a cleartext password request when a token is
+  configured), `ParameterStatus`, `BackendKeyData` and `ReadyForQuery`.
+- `Query` ('Q') runs the SQL through `sql::execute` and answers with
+  `RowDescription` / `DataRow` / `CommandComplete` in text format, or
+  `ErrorResponse`.
+- `Sync`/`Flush` answer `ReadyForQuery`; `Terminate` closes.
+- The connection reuses the same `TransactionGate` as HTTP, so a transaction
+  opened from `psql` is exclusive exactly like an HTTP one, and an unclean
+  disconnect rolls it back.
+
+The extended query protocol, binary result formats and prepared statements are
+not implemented.
+
 ---
 
 ## 6. Durability summary

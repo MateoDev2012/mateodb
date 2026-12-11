@@ -16,6 +16,9 @@ fn main() -> ExitCode {
     if let Ok(data) = std::env::var("MATEODB_DATA") {
         config.data_dir = data.into();
     }
+    if let Ok(addr) = std::env::var("MATEODB_PG_ADDR") {
+        config.pg_addr = Some(addr);
+    }
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -35,8 +38,15 @@ fn main() -> ExitCode {
                     config.token = Some(value);
                 }
             }
+            "--pg-addr" => {
+                if let Some(value) = args.next() {
+                    config.pg_addr = Some(value);
+                }
+            }
             "--help" | "-h" => {
-                println!("mateodb-server [--addr ADDR] [--data DIR] [--token TOKEN]");
+                println!(
+                    "mateodb-server [--addr ADDR] [--data DIR] [--token TOKEN] [--pg-addr ADDR]"
+                );
                 return ExitCode::SUCCESS;
             }
             other => {

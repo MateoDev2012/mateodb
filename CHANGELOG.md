@@ -36,6 +36,9 @@ All notable changes to this project are documented in this file.
 - Serializable isolation with optimistic read validation
   (`MateoDBError::SerializationConflict`) and SQL
   `BEGIN [TRANSACTION] ISOLATION LEVEL ...` syntax.
+- PostgreSQL wire protocol server (simple query, text format, optional
+  cleartext password auth) on `--pg-addr`, sharing the database and
+  transaction gate with the HTTP server (`mateodb::pgwire`).
 
 - Savepoints: `MateoDB::savepoint`, `rollback_to_savepoint` and
   `release_savepoint`, plus SQL `BEGIN`, `COMMIT`, `ROLLBACK`,

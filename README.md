@@ -227,6 +227,16 @@ cargo run --bin mateodb-server -- --data ./data --addr 127.0.0.1:7700 --token se
 | `--addr` | `MATEODB_ADDR` | `127.0.0.1:7700` |
 | `--data` | `MATEODB_DATA` | `mateodb-data` |
 | `--token` | `MATEODB_TOKEN` | none (auth disabled) |
+| `--pg-addr` | `MATEODB_PG_ADDR` | none (PostgreSQL protocol disabled) |
+
+### PostgreSQL wire protocol
+
+With `--pg-addr 127.0.0.1:5432` the server also speaks the PostgreSQL simple
+query protocol, so standard clients can connect (`psql -h 127.0.0.1 -p 5432`).
+Supported today: startup, optional cleartext password authentication (the
+`--token` value), `Query`, `Sync`/`Flush` and `Terminate`; results are
+returned in text format. The extended query protocol, binary formats and
+prepared statements are not implemented yet.
 
 ### HTTP API
 

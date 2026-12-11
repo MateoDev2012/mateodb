@@ -164,6 +164,8 @@ pub struct ServerConfig {
     pub auth: Auth,
     /// Optional TLS configuration.
     pub tls: Option<TlsConfig>,
+    /// Optional address for the PostgreSQL wire protocol listener.
+    pub pg_addr: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -174,6 +176,7 @@ impl Default for ServerConfig {
             token: None,
             auth: Auth::default(),
             tls: None,
+            pg_addr: None,
         }
     }
 }
@@ -208,6 +211,20 @@ pub fn run(config: ServerConfig) -> Result<()> {
     };
     let engine = Arc::new(RwLock::new(MateoDB::open_from_env(&config.data_dir)?));
     let listener = TcpListener::bind(&config.addr)?;
+    let gate = Arc::new(TransactionGate::with_auth(config.auth));
+
+    if let Some(pg_addr) = &config.pg_addr {
+        let pg_listener = TcpListener::bind(pg_addr)?;
+        let pg_engine = Arc::clone(&engine);
+        let pg_gate = Arc::clone(&gate);
+        let pg_token = config.token.clone();
+        println!("PostgreSQL protocol listening on {pg_addr}");
+        std::thread::spawn(move || {
+            if let Err(err) = crate::pgwire::serve(pg_listener, pg_engine, pg_gate, pg_token) {
+                eprintln!("postgres protocol server stopped: {err}");
+            }
+        });
+    }
 
     println!("MateoDB server listening on http://{}", config.addr);
     println!("Data directory: {}", config.data_dir.display());
@@ -215,7 +232,7 @@ pub fn run(config: ServerConfig) -> Result<()> {
         println!("Authentication: bearer token enabled");
     }
 
-    serve(listener, engine, config.token, config.auth, tls)
+    serve_with_gate(listener, engine, config.token, gate, tls)
 }
 
 /// Serves requests on an already bound listener.
@@ -231,8 +248,24 @@ pub fn serve(
     auth: Auth,
     tls: Option<TlsAcceptor>,
 ) -> Result<()> {
-    let connections = Arc::new(AtomicUsize::new(0));
     let gate = Arc::new(TransactionGate::with_auth(auth));
+    serve_with_gate(listener, engine, token, gate, tls)
+}
+
+/// Serves HTTP requests with a shared transaction gate.
+///
+/// # Errors
+///
+/// Returns an error only if the listener fails permanently; per-connection
+/// errors are logged and ignored.
+pub fn serve_with_gate(
+    listener: TcpListener,
+    engine: Arc<RwLock<MateoDB>>,
+    token: Option<String>,
+    gate: Arc<TransactionGate>,
+    tls: Option<TlsAcceptor>,
+) -> Result<()> {
+    let connections = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
             Ok(mut stream) => {
@@ -310,7 +343,7 @@ impl TransactionGate {
     }
 
     /// Waits until a request may run, then marks it in flight.
-    fn enter(&self, session: Option<&str>) -> bool {
+    pub(crate) fn enter(&self, session: Option<&str>) -> bool {
         let mut state = self.lock();
         let deadline = Instant::now() + CONNECTION_TIMEOUT;
         loop {
@@ -334,14 +367,14 @@ impl TransactionGate {
         }
     }
 
-    fn leave(&self) {
+    pub(crate) fn leave(&self) {
         let mut state = self.lock();
         state.busy = state.busy.saturating_sub(1);
         self.changed.notify_all();
     }
 
     /// Reserves the transaction slot for a session once no request is in flight.
-    fn begin(&self, id: &str) -> bool {
+    pub(crate) fn begin(&self, id: &str) -> bool {
         let mut state = self.lock();
         while state.busy > 0 {
             state = self
@@ -356,7 +389,7 @@ impl TransactionGate {
         true
     }
 
-    fn finish(&self) {
+    pub(crate) fn finish(&self) {
         let mut state = self.lock();
         state.owner = None;
         self.changed.notify_all();

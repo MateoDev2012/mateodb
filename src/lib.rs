@@ -42,6 +42,7 @@ pub mod client;
 pub mod error;
 pub mod index;
 pub mod pager;
+pub mod pgwire;
 pub mod server;
 pub mod sql;
 pub mod store;
