@@ -130,6 +130,8 @@ VALUES`, `SELECT` with `WHERE`/`AND`/`OR`, `INNER JOIN`, `LEFT JOIN`,
 `ORDER BY`, `LIMIT`/`OFFSET`, `BETWEEN`, `LIKE`, `IN`, `DISTINCT`,
 `UPDATE ... SET` and `DELETE FROM`.
 
+Upserts: `INSERT ... ON CONFLICT (col) DO NOTHING | DO UPDATE SET ...`.
+
 Set operations: `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`.
 
 Subqueries in `WHERE`: `IN (SELECT ...)` and `[NOT] EXISTS (SELECT ...)`.

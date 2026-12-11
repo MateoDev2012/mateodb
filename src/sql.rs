@@ -231,6 +231,7 @@ enum Statement {
         table: String,
         columns: Vec<String>,
         values: Vec<Value>,
+        conflict: Option<ConflictAction>,
     },
     Select {
         table: String,
@@ -312,6 +313,12 @@ enum Statement {
     Savepoint(String),
     ReleaseSavepoint(String),
     RollbackToSavepoint(String),
+}
+
+#[derive(Debug, Clone)]
+enum ConflictAction {
+    DoNothing,
+    DoUpdate(Vec<(String, Value)>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -975,10 +982,41 @@ impl Parser {
         if columns.len() != values.len() {
             return Err(self.error("column/value count mismatch"));
         }
+
+        let mut conflict = None;
+        if self.eat_keyword("ON") {
+            self.expect_keyword("CONFLICT")?;
+            if self.eat_symbol('(') {
+                self.ident()?;
+                self.expect_symbol(')')?;
+            }
+            self.expect_keyword("DO")?;
+            if self.eat_keyword("NOTHING") {
+                conflict = Some(ConflictAction::DoNothing);
+            } else {
+                self.expect_keyword("UPDATE")?;
+                self.expect_keyword("SET")?;
+                let mut assignments = Vec::new();
+                loop {
+                    let column = self.ident()?;
+                    let op = self.next_op()?;
+                    if op != "=" {
+                        return Err(self.error("expected = in ON CONFLICT DO UPDATE"));
+                    }
+                    assignments.push((column, self.literal()?));
+                    if !self.eat_symbol(',') {
+                        break;
+                    }
+                }
+                conflict = Some(ConflictAction::DoUpdate(assignments));
+            }
+        }
+
         Ok(Statement::Insert {
             table,
             columns,
             values,
+            conflict,
         })
     }
 
@@ -1857,7 +1895,8 @@ fn run_with(
             table,
             columns,
             values,
-        } => insert(db, &table, columns, values),
+            conflict,
+        } => insert(db, &table, columns, values, conflict),
         Statement::Select {
             table,
             projection,
@@ -2082,6 +2121,7 @@ fn insert(
     table: &str,
     columns: Vec<String>,
     values: Vec<Value>,
+    conflict: Option<ConflictAction>,
 ) -> Result<QueryResult, SqlError> {
     ensure_table(db, table)?;
     let schema = load_schema(db, table)?;
@@ -2090,17 +2130,33 @@ fn insert(
         row.insert(column, value);
     }
     let row = Value::Object(row);
-    validate_row(db, table, &schema, &row, None)?;
-    validate_unique_indexes(db, table, &row, None)?;
     let key = match row.get("id") {
         Some(Value::String(id)) => id.clone(),
         Some(Value::Number(id)) => id.to_string(),
         Some(_) => return Err(SqlError::Execution("id must be a string or number".into())),
         None => next_row_key(db)?,
     };
-    if db.get(table, &key).is_some() {
-        return Err(SqlError::Execution(format!("duplicate key {key}")));
+    if let Some(existing) = db.get(table, &key).cloned() {
+        match conflict {
+            Some(ConflictAction::DoNothing) => return Ok(QueryResult::Affected(0)),
+            Some(ConflictAction::DoUpdate(assignments)) => {
+                let mut updated = existing;
+                if let Some(object) = updated.as_object_mut() {
+                    for (column, value) in assignments {
+                        object.insert(column, value);
+                    }
+                }
+                let schema = load_schema(db, table)?;
+                validate_row(db, table, &schema, &updated, Some(&key))?;
+                validate_unique_indexes(db, table, &updated, Some(&key))?;
+                db.set(table, &key, updated)?;
+                return Ok(QueryResult::Affected(1));
+            }
+            None => return Err(SqlError::Execution(format!("duplicate key {key}"))),
+        }
     }
+    validate_row(db, table, &schema, &row, None)?;
+    validate_unique_indexes(db, table, &row, None)?;
     db.set(table, &key, row)?;
     Ok(QueryResult::Affected(1))
 }
@@ -3367,6 +3423,34 @@ mod tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn insert_on_conflict() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE users (id TEXT PRIMARY KEY, balance INTEGER)")
+            .unwrap();
+        db.execute("INSERT INTO users (id, balance) VALUES ('1', 100)")
+            .unwrap();
+
+        db.execute("INSERT INTO users (id, balance) VALUES ('1', 50) ON CONFLICT (id) DO NOTHING")
+            .unwrap();
+        assert_eq!(
+            db.get("users", "1").unwrap().get("balance"),
+            Some(&json!(100))
+        );
+
+        db.execute("INSERT INTO users (id, balance) VALUES ('1', 50) ON CONFLICT (id) DO UPDATE SET balance = 50")
+            .unwrap();
+        assert_eq!(
+            db.get("users", "1").unwrap().get("balance"),
+            Some(&json!(50))
+        );
+
+        assert!(matches!(
+            db.execute("INSERT INTO users (id, balance) VALUES ('1', 1)"),
+            Err(SqlError::Execution(_))
+        ));
     }
 
     #[test]
