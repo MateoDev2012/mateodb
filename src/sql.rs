@@ -233,6 +233,11 @@ enum Statement {
         values: Vec<Value>,
         conflict: Option<ConflictAction>,
     },
+    InsertSelect {
+        table: String,
+        columns: Vec<String>,
+        query: Box<Statement>,
+    },
     Select {
         table: String,
         projection: Projection,
@@ -972,6 +977,15 @@ impl Parser {
             columns.push(self.ident()?);
         }
         self.expect_symbol(')')?;
+        if self.is_keyword("SELECT") {
+            self.position += 1;
+            let query = self.parse_query()?;
+            return Ok(Statement::InsertSelect {
+                table,
+                columns,
+                query: Box::new(query),
+            });
+        }
         self.expect_keyword("VALUES")?;
         self.expect_symbol('(')?;
         let mut values = vec![self.literal()?];
@@ -1897,6 +1911,34 @@ fn run_with(
             values,
             conflict,
         } => insert(db, &table, columns, values, conflict),
+        Statement::InsertSelect {
+            table,
+            columns,
+            query,
+        } => {
+            let result = run_with(db, *query, ctes)?;
+            let rows = match result {
+                QueryResult::Rows(rows) => rows,
+                _ => {
+                    return Err(SqlError::Execution(
+                        "INSERT ... SELECT requires a SELECT".to_string(),
+                    ))
+                }
+            };
+            let mut affected = 0;
+            for row in rows {
+                let values: Vec<Value> = columns
+                    .iter()
+                    .map(|column| row.get(column).cloned().unwrap_or(Value::Null))
+                    .collect();
+                if let QueryResult::Affected(count) =
+                    insert(db, &table, columns.clone(), values, None)?
+                {
+                    affected += count;
+                }
+            }
+            Ok(QueryResult::Affected(affected))
+        }
         Statement::Select {
             table,
             projection,
@@ -3451,6 +3493,22 @@ mod tests {
             db.execute("INSERT INTO users (id, balance) VALUES ('1', 1)"),
             Err(SqlError::Execution(_))
         ));
+    }
+
+    #[test]
+    fn insert_select() {
+        let mut db = database();
+        db.execute("CREATE TABLE adults (id TEXT PRIMARY KEY, name TEXT)")
+            .unwrap();
+        let result = db
+            .execute("INSERT INTO adults (id, name) SELECT id, name FROM users WHERE age >= 18")
+            .unwrap();
+        assert_eq!(result, QueryResult::Affected(2));
+        assert_eq!(db.len("adults"), 2);
+        assert_eq!(
+            db.get("adults", "1").unwrap().get("name"),
+            Some(&json!("Mateo"))
+        );
     }
 
     #[test]

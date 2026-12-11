@@ -130,6 +130,8 @@ VALUES`, `SELECT` with `WHERE`/`AND`/`OR`, `INNER JOIN`, `LEFT JOIN`,
 `ORDER BY`, `LIMIT`/`OFFSET`, `BETWEEN`, `LIKE`, `IN`, `DISTINCT`,
 `UPDATE ... SET` and `DELETE FROM`.
 
+`INSERT INTO ... SELECT ...` for copying rows between tables.
+
 Upserts: `INSERT ... ON CONFLICT (col) DO NOTHING | DO UPDATE SET ...`.
 
 Set operations: `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`.

@@ -29,6 +29,7 @@ All notable changes to this project are documented in this file.
 - Subqueries in `WHERE`: `IN (SELECT ...)` and `[NOT] EXISTS (SELECT ...)`.
 - Column aliases with `AS` for plain and aggregate projections.
 - Common table expressions: `WITH name AS (SELECT ...) SELECT ...`.
+- `INSERT INTO ... SELECT ...`.
 - Upserts: `INSERT ... ON CONFLICT (column) DO NOTHING` and
   `DO UPDATE SET ...`.
 - Window functions: `ROW_NUMBER`, `RANK`, `DENSE_RANK` and aggregate
