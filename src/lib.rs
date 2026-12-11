@@ -37,6 +37,7 @@
 //! Start the mateodb-server binary with the --data, --addr and --token flags,
 //! for example: mateodb-server --data ./data --addr 127.0.0.1:7700 --token secret
 
+pub mod buffer;
 pub mod client;
 pub mod error;
 pub mod index;

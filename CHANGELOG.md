@@ -6,6 +6,9 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- Disk page manager and an LRU buffer pool with pin counts
+  (`mateodb::buffer`), the foundation for the on-disk storage engine.
+
 - Savepoints: `MateoDB::savepoint`, `rollback_to_savepoint` and
   `release_savepoint`, plus SQL `BEGIN`, `COMMIT`, `ROLLBACK`,
   `SAVEPOINT`, `RELEASE SAVEPOINT` and `ROLLBACK TO SAVEPOINT`.
