@@ -30,6 +30,7 @@ All notable changes to this project are documented in this file.
 - Column aliases with `AS` for plain and aggregate projections.
 - Common table expressions: `WITH name AS (SELECT ...) SELECT ...`.
 - `INSERT INTO ... SELECT ...`.
+- `CASE WHEN ... THEN ... ELSE ... END` in projections.
 - Upserts: `INSERT ... ON CONFLICT (column) DO NOTHING` and
   `DO UPDATE SET ...`.
 - Window functions: `ROW_NUMBER`, `RANK`, `DENSE_RANK` and aggregate

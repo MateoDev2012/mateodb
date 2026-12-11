@@ -358,6 +358,11 @@ enum SelectItem {
         order: Option<(String, bool)>,
         alias: Option<String>,
     },
+    Case {
+        whens: Vec<(Condition, Value)>,
+        else_value: Option<Value>,
+        alias: Option<String>,
+    },
 }
 
 type WindowSpec = (Option<String>, Option<(String, bool)>);
@@ -1170,6 +1175,29 @@ impl Parser {
     }
 
     fn parse_select_item(&mut self) -> Result<SelectItem, SqlError> {
+        if self.eat_keyword("CASE") {
+            let mut whens = Vec::new();
+            while self.eat_keyword("WHEN") {
+                let condition = self.parse_condition()?;
+                self.expect_keyword("THEN")?;
+                whens.push((condition, self.literal()?));
+            }
+            if whens.is_empty() {
+                return Err(self.error("CASE requires at least one WHEN"));
+            }
+            let else_value = if self.eat_keyword("ELSE") {
+                Some(self.literal()?)
+            } else {
+                None
+            };
+            self.expect_keyword("END")?;
+            let alias = self.parse_alias()?;
+            return Ok(SelectItem::Case {
+                whens,
+                else_value,
+                alias,
+            });
+        }
         if let Some(Token::Word(word)) = self.peek() {
             let upper = word.to_ascii_uppercase();
             let aggregate = match upper.as_str() {
@@ -2477,6 +2505,20 @@ fn project(row: &Value, projection: &Projection) -> Value {
                             out.insert(key, value.clone());
                         }
                     }
+                    SelectItem::Case {
+                        whens,
+                        else_value,
+                        alias,
+                    } => {
+                        let key = alias.clone().unwrap_or_else(|| "case".to_string());
+                        let value = whens
+                            .iter()
+                            .find(|(condition, _)| row_matches(row, condition))
+                            .map(|(_, value)| value.clone())
+                            .or_else(|| else_value.clone())
+                            .unwrap_or(Value::Null);
+                        out.insert(key, value);
+                    }
                     SelectItem::Aggregate { .. } => {}
                 }
             }
@@ -2506,6 +2548,21 @@ fn aggregate_row(projection: &Projection, rows: &[Value]) -> Value {
                             .clone()
                             .unwrap_or_else(|| aggregate_name(*function, column.as_deref()));
                         out.insert(key, aggregate_value(*function, column.as_deref(), rows));
+                    }
+                    SelectItem::Case {
+                        whens,
+                        else_value,
+                        alias,
+                    } => {
+                        let key = alias.clone().unwrap_or_else(|| "case".to_string());
+                        let first = rows.first().unwrap_or(&Value::Null);
+                        let value = whens
+                            .iter()
+                            .find(|(condition, _)| row_matches(first, condition))
+                            .map(|(_, value)| value.clone())
+                            .or_else(|| else_value.clone())
+                            .unwrap_or(Value::Null);
+                        out.insert(key, value);
                     }
                     SelectItem::Window { .. } => {}
                 }
@@ -3509,6 +3566,21 @@ mod tests {
             db.get("adults", "1").unwrap().get("name"),
             Some(&json!("Mateo"))
         );
+    }
+
+    #[test]
+    fn case_expressions() {
+        let mut db = database();
+        let result = db
+            .execute("SELECT name, CASE WHEN age >= 18 THEN 'adult' ELSE 'minor' END AS kind FROM users ORDER BY name")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows[0], json!({ "name": "Ada", "kind": "adult" }));
+                assert_eq!(rows[1], json!({ "name": "Linus", "kind": "minor" }));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     #[test]

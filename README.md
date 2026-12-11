@@ -132,6 +132,8 @@ VALUES`, `SELECT` with `WHERE`/`AND`/`OR`, `INNER JOIN`, `LEFT JOIN`,
 
 `INSERT INTO ... SELECT ...` for copying rows between tables.
 
+`CASE WHEN ... THEN ... ELSE ... END` expressions in projections.
+
 Upserts: `INSERT ... ON CONFLICT (col) DO NOTHING | DO UPDATE SET ...`.
 
 Set operations: `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`.
