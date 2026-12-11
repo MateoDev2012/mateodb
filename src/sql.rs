@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 
 use crate::error::MateoDBError;
 use crate::index::IndexKey;
-use crate::store::{MateoDB, INDEX_COLLECTION};
+use crate::store::{IsolationLevel, MateoDB, INDEX_COLLECTION};
 
 const SCHEMA_COLLECTION: &str = "_schema";
 const VIEW_COLLECTION: &str = "_views";
@@ -379,7 +379,7 @@ enum Statement {
         name: String,
         if_exists: bool,
     },
-    Begin,
+    Begin(Option<IsolationLevel>),
     Commit,
     Rollback,
     Savepoint(String),
@@ -976,7 +976,27 @@ impl Parser {
             },
             "BEGIN" | "START" => {
                 self.eat_keyword("TRANSACTION");
-                Statement::Begin
+                let mut level = None;
+                if self.eat_keyword("ISOLATION") {
+                    self.expect_keyword("LEVEL")?;
+                    level = Some(if self.eat_keyword("SERIALIZABLE") {
+                        IsolationLevel::Serializable
+                    } else if self.eat_keyword("REPEATABLE") {
+                        self.expect_keyword("READ")?;
+                        IsolationLevel::Snapshot
+                    } else if self.eat_keyword("READ") {
+                        if self.eat_keyword("COMMITTED") || self.eat_keyword("UNCOMMITTED") {
+                            IsolationLevel::ReadCommitted
+                        } else {
+                            return Err(self.error("expected COMMITTED or UNCOMMITTED"));
+                        }
+                    } else {
+                        return Err(
+                            self.error("expected SERIALIZABLE, REPEATABLE READ or READ COMMITTED")
+                        );
+                    });
+                }
+                Statement::Begin(level)
             }
             "COMMIT" => {
                 self.eat_keyword("TRANSACTION");
@@ -2949,8 +2969,11 @@ fn run_with(
             };
             Ok(QueryResult::Rows(rows))
         }
-        Statement::Begin => {
-            db.begin()?;
+        Statement::Begin(level) => {
+            match level {
+                Some(level) => db.begin_with(level)?,
+                None => db.begin()?,
+            }
             Ok(QueryResult::Ok)
         }
         Statement::Commit => {
@@ -5394,6 +5417,21 @@ mod tests {
             QueryResult::Rows(rows) => assert_eq!(rows[0]["plan"], json!("DeleteScan")),
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn isolation_level_syntax() {
+        let mut db = MateoDB::in_memory();
+        db.execute("BEGIN ISOLATION LEVEL SERIALIZABLE").unwrap();
+        db.execute("COMMIT").unwrap();
+        db.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        db.execute("ROLLBACK").unwrap();
+        db.execute("START TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .unwrap();
+        db.execute("COMMIT").unwrap();
+        assert!(db.execute("BEGIN ISOLATION LEVEL BOGUS").is_err());
+        assert!(!db.in_transaction());
     }
 
     #[test]

@@ -22,7 +22,8 @@ Highlights:
 - **Snapshots**: `compact()` folds the log into a snapshot and truncates the WAL.
 - **JSON documents**: values are arbitrary JSON, organised in collections.
 - **HTTP/JSON server**: optional bearer-token authentication.
-- **Transactions**: snapshot isolation with write-conflict detection.
+- **Transactions**: snapshot, read-committed and serializable isolation with
+  conflict detection.
 - **SQL**: CREATE, INSERT, SELECT, UPDATE and DELETE over collections.
 - **Secondary indexes**: B-tree indexes for SQL filters, persisted with
   checkpoints and maintained incrementally on writes.

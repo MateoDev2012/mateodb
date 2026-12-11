@@ -33,6 +33,9 @@ All notable changes to this project are documented in this file.
   transaction no longer deep-copies the whole database. Transactions commit
   atomically at one sequence and obsolete versions are garbage collected
   (VACUUM).
+- Serializable isolation with optimistic read validation
+  (`MateoDBError::SerializationConflict`) and SQL
+  `BEGIN [TRANSACTION] ISOLATION LEVEL ...` syntax.
 
 - Savepoints: `MateoDB::savepoint`, `rollback_to_savepoint` and
   `release_savepoint`, plus SQL `BEGIN`, `COMMIT`, `ROLLBACK`,

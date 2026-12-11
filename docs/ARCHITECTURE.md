@@ -235,7 +235,7 @@ collections : HashMap<collection, HashMap<key, Vec<Version>>>
 Version     : { seq: u64, value: Option<Value> }   // None = deletion tombstone
 
 ActiveTransaction
-  start_seq : commit sequence visible at begin   (Snapshot isolation only)
+  start_seq : commit sequence visible at begin   (Snapshot / Serializable)
   writes    : HashMap<collection, HashMap<key, Option<Value>>>
   records   : Vec<Value>                 // WAL records in order
   savepoints: Vec<Savepoint>
@@ -254,6 +254,11 @@ Two isolation levels exist:
   transaction's own writes (repeatable read).
 - **ReadCommitted**: reads resolve at the latest `commit_seq` plus the
   transaction's own writes.
+- **Serializable**: like Snapshot, but the transaction also records every
+  collection it reads and the commit fails with
+  `MateoDBError::SerializationConflict` if another transaction wrote one of
+  them after `start_seq` (optimistic serializable isolation, including
+  phantom protection at collection granularity).
 
 During a transaction, `set`/`delete` only update `writes` and `records`;
 nothing touches the WAL or the committed collections. Reads (`get`, `keys`,

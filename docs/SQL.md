@@ -424,7 +424,8 @@ EXPLAIN ANALYZE SELECT * FROM users WHERE age = 20;
 ### 4.17 Transactions
 
 ```sql
-BEGIN [TRANSACTION];        -- START [TRANSACTION] also works
+BEGIN [TRANSACTION] [ISOLATION LEVEL
+      SERIALIZABLE | REPEATABLE READ | READ COMMITTED | READ UNCOMMITTED];
 COMMIT [TRANSACTION];
 ROLLBACK [TRANSACTION];
 SAVEPOINT name;
@@ -440,6 +441,11 @@ INSERT INTO t (id, v) VALUES ('2', 'b');
 ROLLBACK TO SAVEPOINT s1;
 COMMIT;
 ```
+
+The default isolation level is Snapshot (repeatable read). `SERIALIZABLE`
+additionally aborts the commit when a collection read by the transaction was
+modified by another committed transaction. `READ UNCOMMITTED` is treated as
+`READ COMMITTED`.
 
 Index-based planning is disabled inside a transaction (the planner falls back
 to a sequential scan).

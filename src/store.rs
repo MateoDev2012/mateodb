@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -115,6 +116,8 @@ pub struct MateoDB {
     collections: HashMap<String, HashMap<String, Vec<Version>>>,
     /// Sequence assigned to the latest committed change.
     commit_seq: u64,
+    /// Last sequence that wrote each collection (Serializable validation).
+    last_write_seq: HashMap<String, u64>,
     wal: Option<File>,
     wal_path: Option<PathBuf>,
     transaction: Option<ActiveTransaction>,
@@ -128,10 +131,14 @@ pub struct MateoDB {
 pub enum IsolationLevel {
     /// Reads see the latest committed state plus the transaction's writes.
     ReadCommitted,
-    /// Reads see the snapshot captured at begin (repeatable read) and the
+    /// Reads see the version visible at begin (repeatable read) and the
     /// commit fails on write-write conflicts.
     #[default]
     Snapshot,
+    /// Like Snapshot, and the commit also fails when any collection the
+    /// transaction read was modified by another committed transaction
+    /// (optimistic serializable isolation).
+    Serializable,
 }
 
 #[derive(Debug, Default)]
@@ -142,6 +149,8 @@ struct ActiveTransaction {
     records: Vec<Value>,
     savepoints: Vec<Savepoint>,
     level: IsolationLevel,
+    /// Collections read by the transaction (Serializable isolation).
+    reads: Mutex<HashSet<String>>,
 }
 
 #[derive(Debug)]
@@ -281,6 +290,7 @@ impl MateoDB {
             path: Some(path),
             collections: versioned(collections),
             commit_seq: 0,
+            last_write_seq: HashMap::new(),
             wal: Some(wal),
             wal_path: Some(wal_path),
             transaction: None,
@@ -301,6 +311,7 @@ impl MateoDB {
     /// own writes.
     #[must_use]
     pub fn get(&self, collection: &str, key: &str) -> Option<&Value> {
+        self.note_read(collection);
         if let Some(transaction) = &self.transaction {
             if let Some(entry) = transaction
                 .writes
@@ -317,11 +328,33 @@ impl MateoDB {
     /// Snapshot isolation, the latest commit otherwise.
     fn read_seq(&self) -> u64 {
         match &self.transaction {
-            Some(transaction) if transaction.level == IsolationLevel::Snapshot => {
+            Some(transaction)
+                if matches!(
+                    transaction.level,
+                    IsolationLevel::Snapshot | IsolationLevel::Serializable
+                ) =>
+            {
                 transaction.start_seq
             }
             _ => self.commit_seq,
         }
+    }
+
+    /// Records that the transaction read a collection (Serializable only).
+    fn note_read(&self, collection: &str) {
+        if let Some(transaction) = &self.transaction {
+            if transaction.level == IsolationLevel::Serializable {
+                let mut reads = transaction
+                    .reads
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                reads.insert(collection.to_string());
+            }
+        }
+    }
+
+    fn record_write(&mut self, collection: &str, seq: u64) {
+        self.last_write_seq.insert(collection.to_string(), seq);
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -380,6 +413,7 @@ impl MateoDB {
         let previous = self.value_at(collection, key, self.commit_seq).cloned();
         self.append(&record)?;
         let seq = self.next_seq();
+        self.record_write(collection, seq);
         self.push_version(collection, key, Some(value.clone()), seq);
         self.update_indexes(collection, key, previous.as_ref(), Some(&value));
         self.maybe_checkpoint()?;
@@ -412,6 +446,7 @@ impl MateoDB {
         }
         self.append(&record)?;
         let seq = self.next_seq();
+        self.record_write(collection, seq);
         self.push_version(collection, key, None, seq);
         self.update_indexes(collection, key, Some(&previous), None);
         self.maybe_checkpoint()?;
@@ -437,7 +472,7 @@ impl MateoDB {
             return Err(MateoDBError::TransactionAlreadyActive);
         }
         let start_seq = match level {
-            IsolationLevel::Snapshot => self.commit_seq,
+            IsolationLevel::Snapshot | IsolationLevel::Serializable => self.commit_seq,
             IsolationLevel::ReadCommitted => 0,
         };
         self.transaction = Some(ActiveTransaction {
@@ -460,7 +495,10 @@ impl MateoDB {
             return Err(MateoDBError::NoActiveTransaction);
         };
 
-        if transaction.level == IsolationLevel::Snapshot {
+        if matches!(
+            transaction.level,
+            IsolationLevel::Snapshot | IsolationLevel::Serializable
+        ) {
             for (collection, entries) in &transaction.writes {
                 for key in entries.keys() {
                     let current = self.value_at(collection, key, self.commit_seq);
@@ -471,6 +509,21 @@ impl MateoDB {
                             key: key.clone(),
                         });
                     }
+                }
+            }
+        }
+        if transaction.level == IsolationLevel::Serializable {
+            let reads = transaction
+                .reads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for collection in reads.iter() {
+                if self
+                    .last_write_seq
+                    .get(collection)
+                    .is_some_and(|seq| *seq > transaction.start_seq)
+                {
+                    return Err(MateoDBError::SerializationConflict(collection.clone()));
                 }
             }
         }
@@ -492,6 +545,7 @@ impl MateoDB {
 
         let seq = self.commit_seq.saturating_add(1);
         for (collection, entries) in transaction.writes {
+            self.record_write(&collection, seq);
             for (key, value) in entries {
                 let previous = self.value_at(&collection, &key, self.commit_seq).cloned();
                 match value {
@@ -596,6 +650,7 @@ impl MateoDB {
     /// Entries of a collection visible to the current reader, without the
     /// transaction's own buffered writes.
     fn visible_base(&self, collection: &str) -> Vec<(&str, &Value)> {
+        self.note_read(collection);
         let seq = self.read_seq();
         self.collections
             .get(collection)
@@ -1079,6 +1134,7 @@ impl MateoDB {
                 if let Some(value) = record.get("value") {
                     let previous = self.value_at(collection, key, self.commit_seq).cloned();
                     let seq = self.next_seq();
+                    self.record_write(collection, seq);
                     self.push_version(collection, key, Some(value.clone()), seq);
                     self.update_indexes(collection, key, previous.as_ref(), Some(value));
                 }
@@ -1086,6 +1142,7 @@ impl MateoDB {
             "delete" => {
                 let previous = self.value_at(collection, key, self.commit_seq).cloned();
                 let seq = self.next_seq();
+                self.record_write(collection, seq);
                 self.push_version(collection, key, None, seq);
                 self.update_indexes(collection, key, previous.as_ref(), None);
             }
@@ -1661,6 +1718,7 @@ mod tests {
 
     fn inject_committed_version(db: &mut MateoDB, collection: &str, key: &str, value: Value) {
         let seq = db.commit_seq + 1;
+        db.last_write_seq.insert(collection.to_string(), seq);
         db.collections
             .entry(collection.to_string())
             .or_default()
@@ -2138,6 +2196,32 @@ mod tests {
         db.rollback().unwrap();
         assert_eq!(db.get("c", "k"), Some(&json!(3)));
         assert_eq!(db.collections["c"]["k"].len(), 1);
+    }
+
+    #[test]
+    fn serializable_detects_read_write_conflicts() {
+        let mut db = MateoDB::in_memory();
+        db.set("c", "a", json!(1)).unwrap();
+        db.begin_with(IsolationLevel::Serializable).unwrap();
+        assert_eq!(db.get("c", "a"), Some(&json!(1)));
+        inject_committed_version(&mut db, "c", "a", json!(9));
+        assert!(matches!(
+            db.commit(),
+            Err(MateoDBError::SerializationConflict(_))
+        ));
+        db.rollback().unwrap();
+        assert_eq!(db.get("c", "a"), Some(&json!(9)));
+    }
+
+    #[test]
+    fn serializable_commits_without_conflicts() {
+        let mut db = MateoDB::in_memory();
+        db.set("c", "a", json!(1)).unwrap();
+        db.begin_with(IsolationLevel::Serializable).unwrap();
+        assert_eq!(db.get("c", "a"), Some(&json!(1)));
+        db.set("c", "b", json!(2)).unwrap();
+        db.commit().unwrap();
+        assert_eq!(db.get("c", "b"), Some(&json!(2)));
     }
 
     #[test]

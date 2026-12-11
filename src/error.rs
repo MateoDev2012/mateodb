@@ -49,6 +49,9 @@ pub enum MateoDBError {
         /// Conflicting key.
         key: String,
     },
+    /// A Serializable transaction read a collection that changed before it
+    /// committed.
+    SerializationConflict(String),
 }
 
 impl fmt::Display for MateoDBError {
@@ -76,6 +79,10 @@ impl fmt::Display for MateoDBError {
             Self::Conflict { collection, key } => {
                 write!(f, "write conflict on {collection}/{key}")
             }
+            Self::SerializationConflict(collection) => write!(
+                f,
+                "serialization conflict on {collection}: it changed since the transaction started"
+            ),
             Self::Remote { status, message } => {
                 write!(f, "remote error {status}: {message}")
             }
@@ -96,6 +103,7 @@ impl std::error::Error for MateoDBError {
             | Self::NoActiveTransaction
             | Self::TransactionOpen
             | Self::Conflict { .. }
+            | Self::SerializationConflict(_)
             | Self::Remote { .. }
             | Self::Crypto(_)
             | Self::Format(_)
