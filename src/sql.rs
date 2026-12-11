@@ -339,6 +339,21 @@ enum SelectItem {
         column: Option<String>,
         alias: Option<String>,
     },
+    Window {
+        function: WindowFn,
+        column: Option<String>,
+        partition_by: Option<String>,
+        order: Option<(String, bool)>,
+        alias: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum WindowFn {
+    RowNumber,
+    Rank,
+    DenseRank,
+    Aggregate(AggregateFn),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1101,36 +1116,88 @@ impl Parser {
     }
 
     fn parse_select_item(&mut self) -> Result<SelectItem, SqlError> {
-        let function = match self.peek() {
-            Some(Token::Word(word)) => match word.to_ascii_uppercase().as_str() {
+        if let Some(Token::Word(word)) = self.peek() {
+            let upper = word.to_ascii_uppercase();
+            let aggregate = match upper.as_str() {
                 "COUNT" => Some(AggregateFn::Count),
                 "SUM" => Some(AggregateFn::Sum),
                 "AVG" => Some(AggregateFn::Avg),
                 "MIN" => Some(AggregateFn::Min),
                 "MAX" => Some(AggregateFn::Max),
                 _ => None,
-            },
-            _ => None,
-        };
-        if let Some(function) = function {
-            self.position += 1;
-            self.expect_symbol('(')?;
-            let column = if self.eat_symbol('*') {
-                None
-            } else {
-                Some(self.column_ref()?)
             };
-            self.expect_symbol(')')?;
-            let alias = self.parse_alias()?;
-            return Ok(SelectItem::Aggregate {
-                function,
-                column,
-                alias,
-            });
+            let window = match upper.as_str() {
+                "ROW_NUMBER" => Some(WindowFn::RowNumber),
+                "RANK" => Some(WindowFn::Rank),
+                "DENSE_RANK" => Some(WindowFn::DenseRank),
+                _ => None,
+            };
+            if aggregate.is_some() || window.is_some() {
+                self.position += 1;
+                self.expect_symbol('(')?;
+                let empty_window_args =
+                    window.is_some() && matches!(self.peek(), Some(Token::Symbol(')')));
+                let column = if self.eat_symbol('*') || empty_window_args {
+                    None
+                } else {
+                    Some(self.column_ref()?)
+                };
+                self.expect_symbol(')')?;
+                if self.eat_keyword("OVER") {
+                    let (partition_by, order) = self.parse_window_spec()?;
+                    let function = match (aggregate, window) {
+                        (Some(aggregate), _) => WindowFn::Aggregate(aggregate),
+                        (_, Some(window)) => window,
+                        _ => unreachable!("one function is always set"),
+                    };
+                    let alias = self.parse_alias()?;
+                    return Ok(SelectItem::Window {
+                        function,
+                        column,
+                        partition_by,
+                        order,
+                        alias,
+                    });
+                }
+                if let Some(window) = window {
+                    return Err(self.error(format!("{window:?} requires an OVER clause")));
+                }
+                let alias = self.parse_alias()?;
+                return Ok(SelectItem::Aggregate {
+                    function: aggregate.expect("checked above"),
+                    column,
+                    alias,
+                });
+            }
         }
         let name = self.column_ref()?;
         let alias = self.parse_alias()?;
         Ok(SelectItem::Column { name, alias })
+    }
+
+    fn parse_window_spec(&mut self) -> Result<(Option<String>, Option<(String, bool)>), SqlError> {
+        self.expect_symbol('(')?;
+        let partition_by = if self.eat_keyword("PARTITION") {
+            self.expect_keyword("BY")?;
+            Some(self.column_ref()?)
+        } else {
+            None
+        };
+        let order = if self.eat_keyword("ORDER") {
+            self.expect_keyword("BY")?;
+            let column = self.column_ref()?;
+            let ascending = if self.eat_keyword("DESC") {
+                false
+            } else {
+                self.eat_keyword("ASC");
+                true
+            };
+            Some((column, ascending))
+        } else {
+            None
+        };
+        self.expect_symbol(')')?;
+        Ok((partition_by, order))
     }
 
     fn parse_alias(&mut self) -> Result<Option<String>, SqlError> {
@@ -2221,6 +2288,8 @@ fn select(
         rows.retain(|row| row_matches(row, condition));
     }
 
+    apply_windows(&mut rows, projection);
+
     if let Some((column, ascending)) = order_by {
         rows.sort_by(|left, right| {
             let ordering = compare_values(
@@ -2289,10 +2358,26 @@ fn project(row: &Value, projection: &Projection) -> Value {
         Projection::Items(items) => {
             let mut out = Map::new();
             for item in items {
-                if let SelectItem::Column { name, alias } = item {
-                    if let Some(value) = row.get(name) {
-                        out.insert(alias.as_deref().unwrap_or(name).to_string(), value.clone());
+                match item {
+                    SelectItem::Column { name, alias } => {
+                        if let Some(value) = row.get(name) {
+                            out.insert(alias.as_deref().unwrap_or(name).to_string(), value.clone());
+                        }
                     }
+                    SelectItem::Window {
+                        function,
+                        column,
+                        alias,
+                        ..
+                    } => {
+                        let key = alias
+                            .clone()
+                            .unwrap_or_else(|| window_name(*function, column.as_deref()));
+                        if let Some(value) = row.get(&key) {
+                            out.insert(key, value.clone());
+                        }
+                    }
+                    SelectItem::Aggregate { .. } => {}
                 }
             }
             Value::Object(out)
@@ -2322,9 +2407,108 @@ fn aggregate_row(projection: &Projection, rows: &[Value]) -> Value {
                             .unwrap_or_else(|| aggregate_name(*function, column.as_deref()));
                         out.insert(key, aggregate_value(*function, column.as_deref(), rows));
                     }
+                    SelectItem::Window { .. } => {}
                 }
             }
             Value::Object(out)
+        }
+    }
+}
+
+fn window_name(function: WindowFn, column: Option<&str>) -> String {
+    match function {
+        WindowFn::RowNumber => "row_number()".to_string(),
+        WindowFn::Rank => "rank()".to_string(),
+        WindowFn::DenseRank => "dense_rank()".to_string(),
+        WindowFn::Aggregate(aggregate) => aggregate_name(aggregate, column),
+    }
+}
+
+fn apply_windows(rows: &mut [Value], projection: &Projection) {
+    let Projection::Items(items) = projection else {
+        return;
+    };
+    for item in items {
+        let SelectItem::Window {
+            function,
+            column,
+            partition_by,
+            order,
+            alias,
+        } = item
+        else {
+            continue;
+        };
+        let key = alias
+            .clone()
+            .unwrap_or_else(|| window_name(*function, column.as_deref()));
+
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let group_key = partition_by
+                .as_ref()
+                .and_then(|column| row.get(column))
+                .map(Value::to_string)
+                .unwrap_or_default();
+            if let Some((_, members)) = groups
+                .iter_mut()
+                .find(|(existing, _)| *existing == group_key)
+            {
+                members.push(index);
+            } else {
+                groups.push((group_key, vec![index]));
+            }
+        }
+
+        for (_, mut members) in groups {
+            if let Some((column, ascending)) = order {
+                members.sort_by(|left, right| {
+                    let ordering = compare_values(
+                        rows[*left].get(column).unwrap_or(&Value::Null),
+                        rows[*right].get(column).unwrap_or(&Value::Null),
+                    );
+                    if *ascending {
+                        ordering
+                    } else {
+                        ordering.reverse()
+                    }
+                });
+            }
+
+            let partition_values: Option<Vec<Value>> = match function {
+                WindowFn::Aggregate(_) => {
+                    Some(members.iter().map(|index| rows[*index].clone()).collect())
+                }
+                _ => None,
+            };
+
+            let mut current_rank = 0;
+            let mut dense = 0;
+            let mut previous: Option<String> = None;
+            for (position, index) in members.iter().enumerate() {
+                let peer = order
+                    .as_ref()
+                    .and_then(|(column, _)| rows[*index].get(column))
+                    .map(Value::to_string);
+                if peer != previous {
+                    current_rank = position + 1;
+                    dense += 1;
+                    previous = peer;
+                }
+                let value = match function {
+                    WindowFn::RowNumber => json!(position + 1),
+                    WindowFn::Rank => json!(current_rank),
+                    WindowFn::DenseRank => json!(dense),
+                    WindowFn::Aggregate(aggregate) => aggregate_value(
+                        *aggregate,
+                        column.as_deref(),
+                        partition_values.as_deref().unwrap_or(&[]),
+                    ),
+                };
+                if let Some(object) = rows[*index].as_object_mut() {
+                    object.insert(key.clone(), value);
+                }
+            }
         }
     }
 }
@@ -3144,6 +3328,43 @@ mod tests {
             db.execute("DROP VIEW adult_names"),
             Err(SqlError::Execution(_))
         ));
+    }
+
+    #[test]
+    fn window_functions() {
+        let mut db = database();
+        let result = db
+            .execute(
+                "SELECT name, ROW_NUMBER() OVER (ORDER BY age DESC) AS position FROM users ORDER BY position",
+            )
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows[0], json!({ "name": "Ada", "position": 1 }));
+                assert_eq!(rows[2], json!({ "name": "Linus", "position": 3 }));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        db.execute("CREATE TABLE sales (id, region, amount)")
+            .unwrap();
+        db.execute("INSERT INTO sales (id, region, amount) VALUES ('1', 'north', 10)")
+            .unwrap();
+        db.execute("INSERT INTO sales (id, region, amount) VALUES ('2', 'north', 5)")
+            .unwrap();
+        db.execute("INSERT INTO sales (id, region, amount) VALUES ('3', 'south', 7)")
+            .unwrap();
+        let result = db
+            .execute("SELECT region, SUM(amount) OVER (PARTITION BY region) AS total FROM sales ORDER BY region")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows[0], json!({ "region": "north", "total": 15 }));
+                assert_eq!(rows[1], json!({ "region": "north", "total": 15 }));
+                assert_eq!(rows[2], json!({ "region": "south", "total": 7 }));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     #[test]

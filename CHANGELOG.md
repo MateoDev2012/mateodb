@@ -29,6 +29,8 @@ All notable changes to this project are documented in this file.
 - Subqueries in `WHERE`: `IN (SELECT ...)` and `[NOT] EXISTS (SELECT ...)`.
 - Column aliases with `AS` for plain and aggregate projections.
 - Common table expressions: `WITH name AS (SELECT ...) SELECT ...`.
+- Window functions: `ROW_NUMBER`, `RANK`, `DENSE_RANK` and aggregate
+  functions with `OVER (PARTITION BY ... ORDER BY ...)`.
 - Views: `CREATE VIEW name AS SELECT ...` and `DROP VIEW`, usable in
   `FROM` and `JOIN`.
 - `CREATE TABLE/INDEX IF NOT EXISTS`, `DROP TABLE/INDEX IF EXISTS`,
