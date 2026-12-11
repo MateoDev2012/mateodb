@@ -530,6 +530,8 @@ struct Join {
 enum JoinKind {
     Inner,
     Left,
+    Right,
+    Full,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1338,8 +1340,17 @@ impl Parser {
                 self.expect_keyword("JOIN")?;
                 JoinKind::Inner
             } else if self.eat_keyword("LEFT") {
+                self.eat_keyword("OUTER");
                 self.expect_keyword("JOIN")?;
                 JoinKind::Left
+            } else if self.eat_keyword("RIGHT") {
+                self.eat_keyword("OUTER");
+                self.expect_keyword("JOIN")?;
+                JoinKind::Right
+            } else if self.eat_keyword("FULL") {
+                self.eat_keyword("OUTER");
+                self.expect_keyword("JOIN")?;
+                JoinKind::Full
             } else if self.eat_keyword("JOIN") {
                 JoinKind::Inner
             } else {
@@ -3060,9 +3071,10 @@ fn select(
                 .collect()
         };
         let mut joined = Vec::new();
+        let mut right_matched = vec![false; right_rows.len()];
         for left in &rows {
             let mut matched = false;
-            for right in &right_rows {
+            for (index, right) in right_rows.iter().enumerate() {
                 let combined = merge_rows(left, right);
                 let left_value = column_value(&combined, &join.left);
                 let right_value = column_value(&combined, &join.right);
@@ -3070,11 +3082,19 @@ fn select(
                     if a == b {
                         joined.push(combined);
                         matched = true;
+                        right_matched[index] = true;
                     }
                 }
             }
-            if !matched && join.kind == JoinKind::Left {
+            if !matched && matches!(join.kind, JoinKind::Left | JoinKind::Full) {
                 joined.push(left.clone());
+            }
+        }
+        if matches!(join.kind, JoinKind::Right | JoinKind::Full) {
+            for (index, right) in right_rows.iter().enumerate() {
+                if !right_matched[index] {
+                    joined.push(right.clone());
+                }
             }
         }
         rows = joined;
@@ -4971,6 +4991,53 @@ mod tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn right_and_full_joins() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE a (id, name)").unwrap();
+        db.execute("CREATE TABLE b (id, a_id)").unwrap();
+        db.execute("INSERT INTO a (id, name) VALUES ('1', 'one')")
+            .unwrap();
+        db.execute("INSERT INTO a (id, name) VALUES ('2', 'two')")
+            .unwrap();
+        db.execute("INSERT INTO b (id, a_id) VALUES ('10', '1')")
+            .unwrap();
+        db.execute("INSERT INTO b (id, a_id) VALUES ('11', '2')")
+            .unwrap();
+        db.execute("INSERT INTO b (id, a_id) VALUES ('12', '99')")
+            .unwrap();
+
+        let rows = |result: QueryResult| match result {
+            QueryResult::Rows(rows) => rows,
+            other => panic!("unexpected result: {other:?}"),
+        };
+
+        assert_eq!(
+            rows(
+                db.execute("SELECT a.name, b.id FROM a RIGHT JOIN b ON a.id = b.a_id")
+                    .unwrap()
+            )
+            .len(),
+            3
+        );
+        assert_eq!(
+            rows(
+                db.execute("SELECT a.name, b.id FROM a FULL JOIN b ON a.id = b.a_id")
+                    .unwrap()
+            )
+            .len(),
+            3
+        );
+        assert_eq!(
+            rows(
+                db.execute("SELECT a.name, b.id FROM a LEFT JOIN b ON a.id = b.a_id")
+                    .unwrap()
+            )
+            .len(),
+            2
+        );
     }
 
     #[test]
