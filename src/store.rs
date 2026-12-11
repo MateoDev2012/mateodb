@@ -16,12 +16,16 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde_json::{json, Value};
 
+use crate::buffer::PageId;
 use crate::error::{MateoDBError, Result};
 use crate::index::SecondaryIndex;
+use crate::pager::PageStore;
 
 const SNAPSHOT_FILE: &str = "snapshot.json";
 const WAL_FILE: &str = "wal.log";
 const WAL_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
+const SNAPSHOT_MANIFEST: &str = "snapshot.meta";
+const SNAPSHOT_POOL_PAGES: usize = 64;
 
 /// A durable, JSON-document key-value store organised in collections.
 ///
@@ -128,24 +132,33 @@ impl MateoDB {
         let path = path.as_ref().to_path_buf();
         fs::create_dir_all(&path)?;
 
-        let snapshot_path = path.join(SNAPSHOT_FILE);
-        let collections = if snapshot_path.exists() {
-            let raw = fs::read(&snapshot_path)?;
-            let payload = if raw.starts_with(b"MDB1") {
-                let hex = String::from_utf8_lossy(&raw[4..]);
-                let decrypted = decrypt_bytes(key, hex.trim())?;
-                decompress(&decrypted)?
-            } else {
-                raw
-            };
-            if payload.iter().all(u8::is_ascii_whitespace) {
-                HashMap::new()
-            } else {
-                let value: Value = serde_json::from_slice(&payload)?;
-                parse_snapshot(value)?
+        let collections = match read_manifest(&path)? {
+            Some((head, file_name, _)) => {
+                let mut pages = PageStore::open(path.join(&file_name), SNAPSHOT_POOL_PAGES)?;
+                let raw = pages.read_blob(head)?;
+                let payload = decode_snapshot(key, &raw)?;
+                if payload.iter().all(u8::is_ascii_whitespace) {
+                    HashMap::new()
+                } else {
+                    let value: Value = serde_json::from_slice(&payload)?;
+                    parse_snapshot(value)?
+                }
             }
-        } else {
-            HashMap::new()
+            None => {
+                let snapshot_path = path.join(SNAPSHOT_FILE);
+                if snapshot_path.exists() {
+                    let raw = fs::read(&snapshot_path)?;
+                    let payload = decode_snapshot(key, &raw)?;
+                    if payload.iter().all(u8::is_ascii_whitespace) {
+                        HashMap::new()
+                    } else {
+                        let value: Value = serde_json::from_slice(&payload)?;
+                        parse_snapshot(value)?
+                    }
+                } else {
+                    HashMap::new()
+                }
+            }
         };
 
         let wal_path = path.join(WAL_FILE);
@@ -573,23 +586,39 @@ impl MateoDB {
             return Ok(());
         };
 
-        let snapshot_path = path.join(SNAPSHOT_FILE);
-        let tmp_path = path.join(format!("{SNAPSHOT_FILE}.tmp"));
-        let snapshot = json!({ "collections": self.collections });
-        {
-            let mut file = File::create(&tmp_path)?;
-            match self.key {
-                Some(key) => {
-                    let compressed = compress(&serde_json::to_vec(&snapshot)?)?;
-                    file.write_all(b"MDB1")?;
-                    file.write_all(encrypt_bytes(key, &compressed)?.as_bytes())?;
-                }
-                None => file.write_all(&serde_json::to_vec(&snapshot)?)?,
+        let previous = read_manifest(&path)?;
+        let seq = previous.as_ref().map_or(1, |(_, _, seq)| seq + 1);
+        let file_name = format!("snapshot-{seq}.pages");
+        let tmp_path = path.join(format!("{file_name}.tmp"));
+
+        let payload = encode_snapshot(self.key, &json!({ "collections": self.collections }))?;
+        let head = {
+            let mut pages = PageStore::open(&tmp_path, SNAPSHOT_POOL_PAGES)?;
+            let head = pages.write_blob(&payload)?;
+            pages.flush()?;
+            head
+        };
+        fs::rename(&tmp_path, path.join(&file_name))?;
+
+        let manifest_path = path.join(SNAPSHOT_MANIFEST);
+        let manifest_tmp = path.join(format!("{SNAPSHOT_MANIFEST}.tmp"));
+        fs::write(
+            &manifest_tmp,
+            serde_json::to_vec(&json!({ "file": file_name, "head": head.0, "seq": seq }))?,
+        )?;
+        fs::rename(&manifest_tmp, &manifest_path)?;
+
+        for entry in fs::read_dir(&path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("snapshot-")
+                && name.ends_with(".pages")
+                && name.as_ref() != file_name.as_str()
+            {
+                let _ = fs::remove_file(entry.path());
             }
-            file.write_all(b"\n")?;
-            file.sync_all()?;
         }
-        fs::rename(&tmp_path, &snapshot_path)?;
 
         let wal_path = path.join(WAL_FILE);
         self.wal = None;
@@ -739,6 +768,57 @@ impl MateoDB {
         if empty {
             self.collections.remove(collection);
         }
+    }
+}
+
+fn read_manifest(path: &Path) -> Result<Option<(PageId, String, u64)>> {
+    let manifest_path = path.join(SNAPSHOT_MANIFEST);
+    if !manifest_path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read(&manifest_path)?;
+    let value: Value = serde_json::from_slice(&raw)?;
+    let head = value
+        .get("head")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid_data("snapshot manifest has no head"))?;
+    let file = value
+        .get("file")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_data("snapshot manifest has no file"))?;
+    if Path::new(file).file_name().and_then(|name| name.to_str()) != Some(file) {
+        return Err(invalid_data("snapshot manifest has an invalid file name"));
+    }
+    let seq = value.get("seq").and_then(Value::as_u64).unwrap_or(0);
+    Ok(Some((PageId(head), file.to_string(), seq)))
+}
+
+fn invalid_data(message: &str) -> MateoDBError {
+    MateoDBError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        message.to_string(),
+    ))
+}
+
+fn encode_snapshot(key: Option<SecretKey>, snapshot: &Value) -> Result<Vec<u8>> {
+    Ok(match key {
+        Some(key) => {
+            let compressed = compress(&serde_json::to_vec(snapshot)?)?;
+            let mut out = b"MDB1".to_vec();
+            out.extend_from_slice(encrypt_bytes(key, &compressed)?.as_bytes());
+            out
+        }
+        None => serde_json::to_vec(snapshot)?,
+    })
+}
+
+fn decode_snapshot(key: Option<SecretKey>, raw: &[u8]) -> Result<Vec<u8>> {
+    if raw.starts_with(b"MDB1") {
+        let hex = String::from_utf8_lossy(&raw[4..]);
+        let decrypted = decrypt_bytes(key, hex.trim())?;
+        decompress(&decrypted)
+    } else {
+        Ok(raw.to_vec())
     }
 }
 
@@ -1088,6 +1168,24 @@ mod tests {
             Err(MateoDBError::SavepointNotFound(_))
         ));
         db.rollback().unwrap();
+    }
+
+    #[test]
+    fn snapshot_is_stored_in_pages() {
+        let dir = temp_dir("paged-snapshot");
+        let mut db = MateoDB::open(&dir).unwrap();
+        db.set("c", "k", json!({ "v": 1 })).unwrap();
+        db.compact().unwrap();
+        assert!(dir.join(SNAPSHOT_MANIFEST).exists());
+        assert!(fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".pages")));
+        drop(db);
+
+        let db = MateoDB::open(&dir).unwrap();
+        assert_eq!(db.get("c", "k"), Some(&json!({ "v": 1 })));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

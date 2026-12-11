@@ -9,6 +9,8 @@ All notable changes to this project are documented in this file.
 - Disk page manager and an LRU buffer pool with pin counts
   (`mateodb::buffer`), the foundation for the on-disk storage engine.
 - Page-chained blob storage with reusable pages (`mateodb::pager`).
+- Checkpoints are now stored in disk pages through the buffer pool, with a
+  manifest and copy-on-write rotation, while the in-memory map stays as cache.
 
 - Savepoints: `MateoDB::savepoint`, `rollback_to_savepoint` and
   `release_savepoint`, plus SQL `BEGIN`, `COMMIT`, `ROLLBACK`,
