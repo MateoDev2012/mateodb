@@ -25,10 +25,43 @@ const SNAPSHOT_FILE: &str = "snapshot.json";
 const WAL_PREFIX: &str = "wal-";
 const WAL_SUFFIX: &str = ".log";
 const WAL_FILE: &str = "wal-000001.log";
-const WAL_SEGMENT_BYTES: u64 = 1024 * 1024;
-const WAL_CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024;
 const SNAPSHOT_MANIFEST: &str = "snapshot.meta";
-const SNAPSHOT_POOL_PAGES: usize = 64;
+
+/// Version of the on-disk snapshot format written by this build.
+///
+/// Version 1 was the unversioned JSON payload; version 2 adds an explicit
+/// `format` field and persists secondary indexes alongside the collections.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 2;
+
+/// Tunable storage settings.
+#[derive(Debug, Clone, Copy)]
+pub struct StorageOptions {
+    /// Pages cached by the checkpoint page store.
+    pub buffer_pool_pages: usize,
+    /// WAL bytes after which a checkpoint runs automatically.
+    pub checkpoint_bytes: u64,
+    /// WAL segment size after which the log rotates.
+    pub wal_segment_bytes: u64,
+}
+
+impl Default for StorageOptions {
+    fn default() -> Self {
+        Self {
+            buffer_pool_pages: 64,
+            checkpoint_bytes: 8 * 1024 * 1024,
+            wal_segment_bytes: 1024 * 1024,
+        }
+    }
+}
+
+/// Size of the durable state of a store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StorageStats {
+    /// Total bytes across all WAL segments.
+    pub wal_bytes: u64,
+    /// Size of the active snapshot file, if any.
+    pub snapshot_bytes: u64,
+}
 
 /// Collection holding declared index metadata (name, table, columns, unique).
 pub const INDEX_COLLECTION: &str = "_indexes";
@@ -74,6 +107,7 @@ pub struct MateoDB {
     wal_path: Option<PathBuf>,
     transaction: Option<ActiveTransaction>,
     indexes: HashMap<(String, String), CachedIndex>,
+    options: StorageOptions,
     key: Option<SecretKey>,
 }
 
@@ -121,7 +155,18 @@ impl MateoDB {
     /// Returns [MateoDBError] when the directory cannot be created, a file
     /// cannot be read, or the WAL contains a corrupted record.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_inner(path, None)
+        Self::open_with_options(path, StorageOptions::default())
+    }
+
+    /// Opens (or creates) a durable store with explicit storage settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError] when the directory cannot be created, a file
+    /// cannot be read, the snapshot format is newer than this build, or the
+    /// WAL contains a corrupted record.
+    pub fn open_with_options(path: impl AsRef<Path>, options: StorageOptions) -> Result<Self> {
+        Self::open_inner(path, None, options)
     }
 
     /// Opens a store, using the MATEODB_KEY environment variable when set.
@@ -151,17 +196,22 @@ impl MateoDB {
     ///
     /// Returns [MateoDBError] when the key is wrong or a file is corrupted.
     pub fn open_with_key(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
-        Self::open_inner(path, Some(SecretKey(key)))
+        Self::open_inner(path, Some(SecretKey(key)), StorageOptions::default())
     }
 
-    fn open_inner(path: impl AsRef<Path>, key: Option<SecretKey>) -> Result<Self> {
+    fn open_inner(
+        path: impl AsRef<Path>,
+        key: Option<SecretKey>,
+        options: StorageOptions,
+    ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         fs::create_dir_all(&path)?;
 
         let (collections, indexes) = match read_manifest(&path)? {
-            Some((head, file_name, _)) => {
-                let mut pages = PageStore::open(path.join(&file_name), SNAPSHOT_POOL_PAGES)?;
-                let raw = pages.read_blob(head)?;
+            Some(manifest) => {
+                let mut pages =
+                    PageStore::open(path.join(&manifest.file), options.buffer_pool_pages)?;
+                let raw = pages.read_blob(manifest.head)?;
                 let payload = decode_snapshot(key, &raw)?;
                 if payload.iter().all(u8::is_ascii_whitespace) {
                     (HashMap::new(), HashMap::new())
@@ -208,6 +258,7 @@ impl MateoDB {
             wal_path: Some(wal_path),
             transaction: None,
             indexes,
+            options,
             key,
         };
         db.replay(&segments)?;
@@ -637,6 +688,31 @@ impl MateoDB {
         Ok(())
     }
 
+    /// Returns the size of the durable state (WAL segments and snapshot).
+    ///
+    /// In-memory stores report zeros.
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError] if the directory cannot be read.
+    pub fn storage_stats(&self) -> Result<StorageStats> {
+        let Some(path) = &self.path else {
+            return Ok(StorageStats::default());
+        };
+        let wal_bytes = wal_segments(path)?
+            .iter()
+            .map(|segment| fs::metadata(segment).map_or(0, |meta| meta.len()))
+            .sum();
+        let snapshot_bytes = match read_manifest(path)? {
+            Some(manifest) => fs::metadata(path.join(&manifest.file)).map_or(0, |meta| meta.len()),
+            None => fs::metadata(path.join(SNAPSHOT_FILE)).map_or(0, |meta| meta.len()),
+        };
+        Ok(StorageStats {
+            wal_bytes,
+            snapshot_bytes,
+        })
+    }
+
     /// Writes a snapshot of the current state and truncates the WAL.
     ///
     /// Useful to keep startup fast once the log has grown large.
@@ -654,19 +730,20 @@ impl MateoDB {
         };
 
         let previous = read_manifest(&path)?;
-        let seq = previous.as_ref().map_or(1, |(_, _, seq)| seq + 1);
+        let seq = previous.as_ref().map_or(1, |manifest| manifest.seq + 1);
         let file_name = format!("snapshot-{seq}.pages");
         let tmp_path = path.join(format!("{file_name}.tmp"));
 
         let payload = encode_snapshot(
             self.key,
             &json!({
+                "format": SNAPSHOT_FORMAT_VERSION,
                 "collections": self.collections,
                 "indexes": indexes_to_value(&self.indexes),
             }),
         )?;
         let head = {
-            let mut pages = PageStore::open(&tmp_path, SNAPSHOT_POOL_PAGES)?;
+            let mut pages = PageStore::open(&tmp_path, self.options.buffer_pool_pages)?;
             let head = pages.write_blob(&payload)?;
             pages.flush()?;
             head
@@ -677,7 +754,12 @@ impl MateoDB {
         let manifest_tmp = path.join(format!("{SNAPSHOT_MANIFEST}.tmp"));
         fs::write(
             &manifest_tmp,
-            serde_json::to_vec(&json!({ "file": file_name, "head": head.0, "seq": seq }))?,
+            serde_json::to_vec(&json!({
+                "file": file_name,
+                "head": head.0,
+                "seq": seq,
+                "format": SNAPSHOT_FORMAT_VERSION,
+            }))?,
         )?;
         fs::rename(&manifest_tmp, &manifest_path)?;
 
@@ -760,7 +842,7 @@ impl MateoDB {
             .iter()
             .map(|segment| fs::metadata(segment).map_or(0, |meta| meta.len()))
             .sum();
-        if size >= WAL_CHECKPOINT_BYTES {
+        if size >= self.options.checkpoint_bytes {
             self.compact()?;
         }
         Ok(())
@@ -816,7 +898,7 @@ impl MateoDB {
             return Ok(());
         };
         let size = fs::metadata(wal_path).map_or(0, |meta| meta.len());
-        if size < WAL_SEGMENT_BYTES {
+        if size < self.options.wal_segment_bytes {
             return Ok(());
         }
         let next = next_segment_path(wal_path);
@@ -960,7 +1042,14 @@ fn next_segment_path(current: &Path) -> PathBuf {
     current.with_file_name(format!("{WAL_PREFIX}{next:06}{WAL_SUFFIX}"))
 }
 
-fn read_manifest(path: &Path) -> Result<Option<(PageId, String, u64)>> {
+#[derive(Debug, Clone)]
+struct SnapshotManifest {
+    head: PageId,
+    file: String,
+    seq: u64,
+}
+
+fn read_manifest(path: &Path) -> Result<Option<SnapshotManifest>> {
     let manifest_path = path.join(SNAPSHOT_MANIFEST);
     if !manifest_path.exists() {
         return Ok(None);
@@ -979,7 +1068,17 @@ fn read_manifest(path: &Path) -> Result<Option<(PageId, String, u64)>> {
         return Err(invalid_data("snapshot manifest has an invalid file name"));
     }
     let seq = value.get("seq").and_then(Value::as_u64).unwrap_or(0);
-    Ok(Some((PageId(head), file.to_string(), seq)))
+    let format = value.get("format").and_then(Value::as_u64).unwrap_or(1);
+    if format > u64::from(SNAPSHOT_FORMAT_VERSION) {
+        return Err(MateoDBError::Format(format!(
+            "snapshot format {format} is newer than the supported format {SNAPSHOT_FORMAT_VERSION}"
+        )));
+    }
+    Ok(Some(SnapshotManifest {
+        head: PageId(head),
+        file: file.to_string(),
+        seq,
+    }))
 }
 
 fn invalid_data(message: &str) -> MateoDBError {
@@ -1103,6 +1202,12 @@ type IndexCache = HashMap<(String, String), CachedIndex>;
 type Collections = HashMap<String, HashMap<String, Value>>;
 
 fn parse_snapshot(value: Value) -> Result<(Collections, IndexCache)> {
+    let format = value.get("format").and_then(Value::as_u64).unwrap_or(1);
+    if format > u64::from(SNAPSHOT_FORMAT_VERSION) {
+        return Err(MateoDBError::Format(format!(
+            "snapshot format {format} is newer than the supported format {SNAPSHOT_FORMAT_VERSION}"
+        )));
+    }
     let collections = value
         .get("collections")
         .cloned()
@@ -1373,7 +1478,8 @@ mod tests {
     fn automatic_checkpoint_keeps_the_wal_small() {
         let dir = temp_dir("checkpoint");
         let mut db = MateoDB::open(&dir).unwrap();
-        let big = "x".repeat(WAL_CHECKPOINT_BYTES as usize + 1);
+        let checkpoint_bytes = StorageOptions::default().checkpoint_bytes;
+        let big = "x".repeat(checkpoint_bytes as usize + 1);
         db.set("c", "k", json!(big)).unwrap();
         let wal_size = fs::metadata(dir.join(WAL_FILE)).unwrap().len();
         assert!(
@@ -1384,9 +1490,107 @@ mod tests {
         let db = MateoDB::open(&dir).unwrap();
         assert_eq!(
             db.get("c", "k").and_then(Value::as_str).map(str::len),
-            Some(WAL_CHECKPOINT_BYTES as usize + 1)
+            Some(checkpoint_bytes as usize + 1)
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_storage_options_control_checkpointing() {
+        let dir = temp_dir("checkpoint-options");
+        let options = StorageOptions {
+            checkpoint_bytes: 256,
+            ..StorageOptions::default()
+        };
+        let mut db = MateoDB::open_with_options(&dir, options).unwrap();
+        db.set("c", "k", json!("y".repeat(512))).unwrap();
+        let wal_size = fs::metadata(dir.join(WAL_FILE)).unwrap().len();
+        assert!(wal_size < 256, "wal should have been checkpointed");
+        let stats = db.storage_stats().unwrap();
+        assert_eq!(stats.wal_bytes, wal_size);
+        assert!(stats.snapshot_bytes > 0);
+        drop(db);
+        let db = MateoDB::open(&dir).unwrap();
+        assert_eq!(
+            db.get("c", "k").and_then(Value::as_str).map(str::len),
+            Some(512)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_records_the_current_format() {
+        let dir = temp_dir("format-manifest");
+        let mut db = MateoDB::open(&dir).unwrap();
+        db.set("c", "k", json!(1)).unwrap();
+        db.compact().unwrap();
+        let raw = fs::read(dir.join(SNAPSHOT_MANIFEST)).unwrap();
+        let manifest: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            manifest.get("format").and_then(Value::as_u64),
+            Some(u64::from(SNAPSHOT_FORMAT_VERSION))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_unversioned_snapshot_is_still_read() {
+        let dir = temp_dir("format-legacy");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(SNAPSHOT_FILE),
+            serde_json::to_vec(&json!({
+                "collections": { "users": { "1": { "name": "Mateo" } } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let db = MateoDB::open(&dir).unwrap();
+        assert_eq!(db.get("users", "1"), Some(&json!({ "name": "Mateo" })));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newer_snapshot_format_is_rejected() {
+        let dir = temp_dir("format-future");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(SNAPSHOT_FILE),
+            serde_json::to_vec(&json!({
+                "format": SNAPSHOT_FORMAT_VERSION + 1,
+                "collections": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(MateoDB::open(&dir), Err(MateoDBError::Format(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newer_manifest_format_is_rejected() {
+        let dir = temp_dir("format-manifest-future");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("snapshot-1.pages"), b"").unwrap();
+        fs::write(
+            dir.join(SNAPSHOT_MANIFEST),
+            serde_json::to_vec(&json!({
+                "file": "snapshot-1.pages",
+                "head": 0,
+                "seq": 1,
+                "format": SNAPSHOT_FORMAT_VERSION + 1,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(MateoDB::open(&dir), Err(MateoDBError::Format(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_memory_storage_stats_are_zero() {
+        let db = MateoDB::in_memory();
+        assert_eq!(db.storage_stats().unwrap(), StorageStats::default());
     }
 
     #[test]

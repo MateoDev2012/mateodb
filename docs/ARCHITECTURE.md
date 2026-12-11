@@ -107,14 +107,18 @@ Every mutation is appended to a WAL before it is applied in memory. Durability
 comes from `write_all` followed by `sync_data` (fsync).
 
 - WAL files are named `wal-000001.log`, `wal-000002.log`, ...
-- `WAL_SEGMENT_BYTES = 1 MiB`: when the active segment reaches this size,
-  `maybe_rotate` opens the next numbered segment and switches to it.
+- `wal_segment_bytes` (default 1 MiB): when the active segment reaches this
+  size, `maybe_rotate` opens the next numbered segment and switches to it.
 - Records are one JSON object per line. A mutation record is
   `{"op":"set"|"delete","collection":...,"key":...,"value":...}`.
 - A transaction is written as `tx_begin`, the buffered records, and
   `tx_commit` in a single write followed by one fsync.
-- `WAL_CHECKPOINT_BYTES = 8 MiB`: after a write, if the total size of all WAL
-  segments reaches this threshold, `maybe_checkpoint` triggers `compact`.
+- `checkpoint_bytes` (default 8 MiB): after a write, if the total size of
+  all WAL segments reaches this threshold, `maybe_checkpoint` triggers
+  `compact`. `wal_segment_bytes`, `checkpoint_bytes` and the checkpoint page
+  pool size are configurable through [`StorageOptions`] (see
+  `MateoDB::open_with_options`), and `MateoDB::storage_stats` reports the
+  current WAL and snapshot sizes.
 
 On open, `replay` reads the segments in sorted order:
 
@@ -144,8 +148,9 @@ WAL. It is rejected while a transaction is open.
 3. Write the blob into `snapshot-{seq}.pages.tmp` through a `PageStore`.
 4. `fs::rename` the temporary file to `snapshot-{seq}.pages` (atomic on the same
    filesystem).
-5. Write `snapshot.meta.tmp` containing `{"file":..., "head":..., "seq":...}`
-   and rename it to `snapshot.meta`.
+5. Write `snapshot.meta.tmp` containing
+   `{"file":..., "head":..., "seq":..., "format":2}` and rename it to
+   `snapshot.meta`.
 6. Delete every other `snapshot-*.pages` file.
 7. Close the WAL, delete all WAL segments, and open a fresh `wal-000001.log`.
 
@@ -156,6 +161,15 @@ is the copy-on-write rotation of the durable state.
 
 On open, the manifest is authoritative: it provides the snapshot file name and
 the head page. A legacy `snapshot.json` is still read when no manifest exists.
+
+#### Format versioning
+
+`SNAPSHOT_FORMAT_VERSION` is the format written by this build (currently
+`2`: an explicit `format` field plus persisted secondary indexes). Both the
+manifest and the snapshot payload carry it. A payload or manifest without a
+`format` field is treated as version 1 and still loads; a version newer than
+the supported one is rejected with `MateoDBError::Format` instead of being
+misread.
 
 #### Snapshot encode/decode
 
@@ -454,7 +468,7 @@ write path:
     -> (outside) append to WAL segment, fsync
     -> apply in memory
     -> rotate segment at 1 MiB
-    -> checkpoint (snapshot + WAL truncate) at 8 MiB
+    -> checkpoint (snapshot + WAL truncate) at checkpoint_bytes (8 MiB default)
 
 recovery path:
   manifest -> snapshot pages -> decode (gunzip, decrypt)

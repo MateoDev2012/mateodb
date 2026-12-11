@@ -14,6 +14,12 @@ All notable changes to this project are documented in this file.
 - Persistent secondary indexes: index B-trees are serialized into checkpoints,
   loaded on open, kept in sync during WAL replay, and updated incrementally on
   writes instead of being rebuilt after every change.
+- Versioned storage format (`SNAPSHOT_FORMAT_VERSION`): manifests and
+  snapshots record their format, legacy unversioned snapshots still load and
+  newer formats are rejected with a clear error.
+- `StorageOptions` (buffer pool pages, checkpoint and WAL segment thresholds)
+  with `MateoDB::open_with_options`, and `MateoDB::storage_stats` reporting
+  WAL and snapshot sizes.
 
 - Savepoints: `MateoDB::savepoint`, `rollback_to_savepoint` and
   `release_savepoint`, plus SQL `BEGIN`, `COMMIT`, `ROLLBACK`,

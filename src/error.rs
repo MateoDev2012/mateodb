@@ -38,6 +38,8 @@ pub enum MateoDBError {
     },
     /// Encryption or decryption failed.
     Crypto(String),
+    /// The on-disk format is not supported by this build.
+    Format(String),
     /// The requested savepoint does not exist.
     SavepointNotFound(String),
     /// A key changed between the transaction snapshot and its commit.
@@ -78,6 +80,7 @@ impl fmt::Display for MateoDBError {
                 write!(f, "remote error {status}: {message}")
             }
             Self::Crypto(message) => write!(f, "crypto error: {message}"),
+            Self::Format(message) => write!(f, "unsupported storage format: {message}"),
             Self::SavepointNotFound(name) => write!(f, "savepoint not found: {name}"),
         }
     }
@@ -95,6 +98,7 @@ impl std::error::Error for MateoDBError {
             | Self::Conflict { .. }
             | Self::Remote { .. }
             | Self::Crypto(_)
+            | Self::Format(_)
             | Self::SavepointNotFound(_) => None,
         }
     }
