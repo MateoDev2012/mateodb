@@ -2542,6 +2542,13 @@ fn show_views(db: &MateoDB) -> Result<QueryResult, SqlError> {
 }
 
 fn describe(db: &MateoDB, table: &str) -> Result<QueryResult, SqlError> {
+    if db.get(SCHEMA_COLLECTION, table).is_none() {
+        if let Some(sql) = db.get(VIEW_COLLECTION, table) {
+            return Ok(QueryResult::Rows(vec![
+                json!({ "view": table, "sql": sql }),
+            ]));
+        }
+    }
     let schema = load_schema(db, table)?;
     let rows: Vec<Value> = schema
         .columns
@@ -5353,6 +5360,20 @@ mod tests {
             .unwrap();
         match db.execute("SHOW INDEXES").unwrap() {
             QueryResult::Rows(rows) => assert_eq!(rows[0]["columns"], json!(["value"])),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn describe_view_shows_its_definition() {
+        let mut db = database();
+        db.execute("CREATE VIEW adults AS SELECT id FROM users WHERE age >= 18")
+            .unwrap();
+        match db.execute("DESCRIBE adults").unwrap() {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows[0]["view"], json!("adults"));
+                assert!(rows[0]["sql"].as_str().unwrap().contains("SELECT"));
+            }
             other => panic!("unexpected result: {other:?}"),
         }
     }

@@ -37,6 +37,7 @@ All notable changes to this project are documented in this file.
 - `ALTER TABLE ... ALTER COLUMN ... SET/DROP NOT NULL`.
 - `ALTER TABLE ... ALTER COLUMN ... TYPE <type>` (validates existing rows).
 - Renaming a column now updates the metadata of indexes that use it.
+- `DESCRIBE view` returns the view definition.
 - Table aliases and aggregate `FILTER (WHERE ...)`.
 - `UPDATE ... FROM`, `DELETE ... USING` and column-to-column comparisons in
   `WHERE`.
