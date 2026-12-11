@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Added
+
+- Savepoints: `MateoDB::savepoint`, `rollback_to_savepoint` and
+  `release_savepoint`, plus SQL `BEGIN`, `COMMIT`, `ROLLBACK`,
+  `SAVEPOINT`, `RELEASE SAVEPOINT` and `ROLLBACK TO SAVEPOINT`.
+- SQL `HAVING` for aggregate filters (`HAVING SUM(amount) > 10`).
+
 ## 0.4.0 - 2026-12-10
 
 Final release of the 0.4 line. Same feature set as 0.3.5; the public API is

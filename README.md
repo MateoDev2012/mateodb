@@ -126,8 +126,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Supported: `CREATE TABLE` (typed columns and constraints), `INSERT INTO ...
 VALUES`, `SELECT` with `WHERE`/`AND`/`OR`, `INNER JOIN`, `LEFT JOIN`,
-`GROUP BY`, aggregate functions (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`),
+`GROUP BY`, `HAVING`, aggregate functions (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`),
 `ORDER BY`, `LIMIT`, `UPDATE ... SET` and `DELETE FROM`.
+
+Transaction control is available in SQL too: `BEGIN`, `COMMIT`, `ROLLBACK`,
+`SAVEPOINT name`, `RELEASE SAVEPOINT name` and `ROLLBACK TO SAVEPOINT name`.
 
 ```sql
 CREATE TABLE users (id TEXT PRIMARY KEY, age INTEGER NOT NULL CHECK (age >= 0));

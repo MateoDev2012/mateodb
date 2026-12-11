@@ -38,6 +38,8 @@ pub enum MateoDBError {
     },
     /// Encryption or decryption failed.
     Crypto(String),
+    /// The requested savepoint does not exist.
+    SavepointNotFound(String),
     /// A key changed between the transaction snapshot and its commit.
     Conflict {
         /// Collection of the conflicting key.
@@ -76,6 +78,7 @@ impl fmt::Display for MateoDBError {
                 write!(f, "remote error {status}: {message}")
             }
             Self::Crypto(message) => write!(f, "crypto error: {message}"),
+            Self::SavepointNotFound(name) => write!(f, "savepoint not found: {name}"),
         }
     }
 }
@@ -91,7 +94,8 @@ impl std::error::Error for MateoDBError {
             | Self::TransactionOpen
             | Self::Conflict { .. }
             | Self::Remote { .. }
-            | Self::Crypto(_) => None,
+            | Self::Crypto(_)
+            | Self::SavepointNotFound(_) => None,
         }
     }
 }

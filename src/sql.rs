@@ -220,6 +220,7 @@ enum Statement {
         filter: Option<Condition>,
         joins: Vec<Join>,
         group_by: Option<String>,
+        having: Option<Condition>,
         order_by: Option<(String, bool)>,
         limit: Option<usize>,
     },
@@ -232,6 +233,12 @@ enum Statement {
         table: String,
         filter: Option<Condition>,
     },
+    Begin,
+    Commit,
+    Rollback,
+    Savepoint(String),
+    ReleaseSavepoint(String),
+    RollbackToSavepoint(String),
 }
 
 #[derive(Debug)]
@@ -522,6 +529,28 @@ impl Parser {
             "SELECT" => self.parse_select()?,
             "UPDATE" => self.parse_update()?,
             "DELETE" => self.parse_delete()?,
+            "BEGIN" | "START" => {
+                self.eat_keyword("TRANSACTION");
+                Statement::Begin
+            }
+            "COMMIT" => {
+                self.eat_keyword("TRANSACTION");
+                Statement::Commit
+            }
+            "ROLLBACK" => {
+                if self.eat_keyword("TO") {
+                    self.eat_keyword("SAVEPOINT");
+                    Statement::RollbackToSavepoint(self.ident()?)
+                } else {
+                    self.eat_keyword("TRANSACTION");
+                    Statement::Rollback
+                }
+            }
+            "SAVEPOINT" => Statement::Savepoint(self.ident()?),
+            "RELEASE" => {
+                self.eat_keyword("SAVEPOINT");
+                Statement::ReleaseSavepoint(self.ident()?)
+            }
             other => return Err(self.error(format!("unsupported statement {other}"))),
         };
         self.eat_symbol(';');
@@ -667,6 +696,11 @@ impl Parser {
         } else {
             None
         };
+        let having = if self.eat_keyword("HAVING") {
+            Some(self.parse_having_condition()?)
+        } else {
+            None
+        };
         let order_by = if self.eat_keyword("ORDER") {
             self.expect_keyword("BY")?;
             let column = self.column_ref()?;
@@ -694,6 +728,7 @@ impl Parser {
             filter,
             joins,
             group_by,
+            having,
             order_by,
             limit,
         })
@@ -771,6 +806,47 @@ impl Parser {
             return Ok(format!("{first}.{second}"));
         }
         Ok(first)
+    }
+
+    fn parse_having_condition(&mut self) -> Result<Condition, SqlError> {
+        let column = self.parse_having_operand()?;
+        let op = match self.next_op()?.as_str() {
+            "=" => Comparison::Eq,
+            "!=" => Comparison::NotEq,
+            "<" => Comparison::Lt,
+            "<=" => Comparison::LtEq,
+            ">" => Comparison::Gt,
+            ">=" => Comparison::GtEq,
+            other => return Err(self.error(format!("unsupported operator {other}"))),
+        };
+        let value = self.literal()?;
+        Ok(Condition::Compare { column, op, value })
+    }
+
+    fn parse_having_operand(&mut self) -> Result<String, SqlError> {
+        let function = match self.peek() {
+            Some(Token::Word(word)) => match word.to_ascii_uppercase().as_str() {
+                "COUNT" => Some(AggregateFn::Count),
+                "SUM" => Some(AggregateFn::Sum),
+                "AVG" => Some(AggregateFn::Avg),
+                "MIN" => Some(AggregateFn::Min),
+                "MAX" => Some(AggregateFn::Max),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(function) = function {
+            self.position += 1;
+            self.expect_symbol('(')?;
+            let column = if self.eat_symbol('*') {
+                None
+            } else {
+                Some(self.column_ref()?)
+            };
+            self.expect_symbol(')')?;
+            return Ok(aggregate_name(function, column.as_deref()));
+        }
+        self.column_ref()
     }
 
     fn parse_condition(&mut self) -> Result<Condition, SqlError> {
@@ -922,6 +998,7 @@ fn run(db: &mut MateoDB, statement: Statement) -> Result<QueryResult, SqlError> 
             filter,
             joins,
             group_by,
+            having,
             order_by,
             limit,
         } => select(
@@ -931,6 +1008,7 @@ fn run(db: &mut MateoDB, statement: Statement) -> Result<QueryResult, SqlError> 
             filter.as_ref(),
             &joins,
             group_by.as_deref(),
+            having.as_ref(),
             order_by,
             limit,
         ),
@@ -940,6 +1018,30 @@ fn run(db: &mut MateoDB, statement: Statement) -> Result<QueryResult, SqlError> 
             filter,
         } => update(db, &table, assignments, filter.as_ref()),
         Statement::Delete { table, filter } => delete(db, &table, filter.as_ref()),
+        Statement::Begin => {
+            db.begin()?;
+            Ok(QueryResult::Ok)
+        }
+        Statement::Commit => {
+            db.commit()?;
+            Ok(QueryResult::Ok)
+        }
+        Statement::Rollback => {
+            db.rollback()?;
+            Ok(QueryResult::Ok)
+        }
+        Statement::Savepoint(name) => {
+            db.savepoint(&name)?;
+            Ok(QueryResult::Ok)
+        }
+        Statement::ReleaseSavepoint(name) => {
+            db.release_savepoint(&name)?;
+            Ok(QueryResult::Ok)
+        }
+        Statement::RollbackToSavepoint(name) => {
+            db.rollback_to_savepoint(&name)?;
+            Ok(QueryResult::Ok)
+        }
     }
 }
 
@@ -1110,6 +1212,7 @@ fn select(
     filter: Option<&Condition>,
     joins: &[Join],
     group_by: Option<&str>,
+    having: Option<&Condition>,
     order_by: Option<(String, bool)>,
     limit: Option<usize>,
 ) -> Result<QueryResult, SqlError> {
@@ -1200,6 +1303,10 @@ fn select(
             .collect();
     } else if has_aggregate {
         rows = vec![aggregate_row(projection, &rows)];
+    }
+
+    if let Some(condition) = having {
+        rows.retain(|row| row_matches(row, condition));
     }
 
     if let Some((column, ascending)) = order_by {
@@ -1721,6 +1828,56 @@ mod tests {
             db.execute("INSERT INTO orders (id, user_id) VALUES ('11', '999')"),
             Err(SqlError::Execution(_))
         ));
+    }
+
+    #[test]
+    fn sql_transaction_statements() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE t (id, v)").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO t (id, v) VALUES ('1', 'a')")
+            .unwrap();
+        db.execute("SAVEPOINT s1").unwrap();
+        db.execute("INSERT INTO t (id, v) VALUES ('2', 'b')")
+            .unwrap();
+        db.execute("ROLLBACK TO SAVEPOINT s1").unwrap();
+        db.execute("INSERT INTO t (id, v) VALUES ('3', 'c')")
+            .unwrap();
+        db.execute("COMMIT").unwrap();
+
+        assert_eq!(db.len("t"), 2);
+        assert_eq!(db.get("t", "2"), None);
+        assert_eq!(db.get("t", "3"), Some(&json!({ "id": "3", "v": "c" })));
+
+        db.execute("BEGIN").unwrap();
+        db.execute("DELETE FROM t").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(db.len("t"), 2);
+    }
+
+    #[test]
+    fn having_filters_groups() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE sales (id, region, amount)")
+            .unwrap();
+        for (id, region, amount) in [("1", "north", 10), ("2", "north", 5), ("3", "south", 7)] {
+            db.execute(&format!(
+                "INSERT INTO sales (id, region, amount) VALUES ('{id}', '{region}', {amount})"
+            ))
+            .unwrap();
+        }
+        let result = db
+            .execute(
+                "SELECT region, SUM(amount) FROM sales GROUP BY region HAVING SUM(amount) > 10 ORDER BY region",
+            )
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0], json!({ "region": "north", "sum(amount)": 15 }));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     #[test]

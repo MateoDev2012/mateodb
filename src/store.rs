@@ -64,6 +64,14 @@ struct ActiveTransaction {
     snapshot: HashMap<String, HashMap<String, Value>>,
     writes: HashMap<String, HashMap<String, Option<Value>>>,
     records: Vec<Value>,
+    savepoints: Vec<Savepoint>,
+}
+
+#[derive(Debug)]
+struct Savepoint {
+    name: String,
+    writes: HashMap<String, HashMap<String, Option<Value>>>,
+    records_len: usize,
 }
 
 impl MateoDB {
@@ -343,6 +351,68 @@ impl MateoDB {
     #[must_use]
     pub fn in_transaction(&self) -> bool {
         self.transaction.is_some()
+    }
+
+    /// Marks a savepoint inside the current transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError::NoActiveTransaction] when no transaction is open.
+    pub fn savepoint(&mut self, name: &str) -> Result<()> {
+        let Some(transaction) = self.transaction.as_mut() else {
+            return Err(MateoDBError::NoActiveTransaction);
+        };
+        transaction.savepoints.push(Savepoint {
+            name: name.to_string(),
+            writes: transaction.writes.clone(),
+            records_len: transaction.records.len(),
+        });
+        Ok(())
+    }
+
+    /// Discards changes made after the named savepoint, keeping the savepoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError::NoActiveTransaction] when no transaction is open,
+    /// or [MateoDBError::SavepointNotFound] if the name does not exist.
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
+        let Some(transaction) = self.transaction.as_mut() else {
+            return Err(MateoDBError::NoActiveTransaction);
+        };
+        let Some(index) = transaction
+            .savepoints
+            .iter()
+            .rposition(|savepoint| savepoint.name == name)
+        else {
+            return Err(MateoDBError::SavepointNotFound(name.to_string()));
+        };
+        let savepoint = &transaction.savepoints[index];
+        transaction.writes = savepoint.writes.clone();
+        transaction.records.truncate(savepoint.records_len);
+        transaction.savepoints.truncate(index + 1);
+        Ok(())
+    }
+
+    /// Forgets the named savepoint and any created after it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError::NoActiveTransaction] when no transaction is open,
+    /// or [MateoDBError::SavepointNotFound] if the name does not exist.
+    pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
+        let Some(transaction) = self.transaction.as_mut() else {
+            return Err(MateoDBError::NoActiveTransaction);
+        };
+        let Some(index) = transaction
+            .savepoints
+            .iter()
+            .rposition(|savepoint| savepoint.name == name)
+        else {
+            return Err(MateoDBError::SavepointNotFound(name.to_string()));
+        };
+        transaction.savepoints.truncate(index);
+        Ok(())
     }
 
     /// Returns the sorted keys of a collection, including transaction writes.
@@ -979,6 +1049,45 @@ mod tests {
         }
         assert!(MateoDB::open_with_key(&dir, [2u8; 32]).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn savepoints_roll_back_partial_work() {
+        let dir = temp_dir("savepoint");
+        {
+            let mut db = MateoDB::open(&dir).unwrap();
+            db.begin().unwrap();
+            db.set("c", "a", json!(1)).unwrap();
+            db.savepoint("s1").unwrap();
+            db.set("c", "b", json!(2)).unwrap();
+            db.delete("c", "a").unwrap();
+            db.rollback_to_savepoint("s1").unwrap();
+            assert_eq!(db.get("c", "a"), Some(&json!(1)));
+            assert_eq!(db.get("c", "b"), None);
+            db.set("c", "c", json!(3)).unwrap();
+            db.release_savepoint("s1").unwrap();
+            db.commit().unwrap();
+        }
+        let db = MateoDB::open(&dir).unwrap();
+        assert_eq!(db.get("c", "a"), Some(&json!(1)));
+        assert_eq!(db.get("c", "b"), None);
+        assert_eq!(db.get("c", "c"), Some(&json!(3)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn savepoint_errors() {
+        let mut db = MateoDB::in_memory();
+        assert!(matches!(
+            db.savepoint("s"),
+            Err(MateoDBError::NoActiveTransaction)
+        ));
+        db.begin().unwrap();
+        assert!(matches!(
+            db.rollback_to_savepoint("missing"),
+            Err(MateoDBError::SavepointNotFound(_))
+        ));
+        db.rollback().unwrap();
     }
 
     #[test]
