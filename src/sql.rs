@@ -539,6 +539,7 @@ struct ColumnDef {
     unique: bool,
     check: Option<Condition>,
     references: Option<(String, String)>,
+    default: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -560,6 +561,7 @@ impl Schema {
                     "unique": column.unique,
                     "check": column.check.as_ref().map(condition_to_json),
                     "references": column.references.as_ref().map(|(table, column)| json!({ "table": table, "column": column })),
+                    "default": column.default,
                 })
             })
             .collect();
@@ -582,6 +584,7 @@ impl Schema {
                             unique: false,
                             check: None,
                             references: None,
+                            default: None,
                         }),
                         Value::Object(_) => Some(ColumnDef {
                             name: entry.get("name").and_then(Value::as_str)?.to_string(),
@@ -607,6 +610,10 @@ impl Schema {
                                     reference.get("column")?.as_str()?.to_string(),
                                 ))
                             }),
+                            default: entry
+                                .get("default")
+                                .filter(|value| !value.is_null())
+                                .cloned(),
                         }),
                         _ => None,
                     })
@@ -1048,6 +1055,7 @@ impl Parser {
             unique: false,
             check: None,
             references: None,
+            default: None,
         };
         if let Some(Token::Word(word)) = self.peek() {
             if let Some(column_type) = ColumnType::parse(word) {
@@ -1070,6 +1078,8 @@ impl Parser {
                 self.expect_symbol('(')?;
                 column.check = Some(self.parse_condition()?);
                 self.expect_symbol(')')?;
+            } else if self.eat_keyword("DEFAULT") {
+                column.default = Some(self.literal()?);
             } else if self.eat_keyword("REFERENCES") {
                 let table = self.ident()?;
                 self.expect_symbol('(')?;
@@ -1086,6 +1096,17 @@ impl Parser {
     fn parse_insert(&mut self) -> Result<Statement, SqlError> {
         self.expect_keyword("INTO")?;
         let table = self.ident()?;
+        if self.eat_keyword("DEFAULT") {
+            self.expect_keyword("VALUES")?;
+            let returning = self.parse_returning()?;
+            return Ok(Statement::Insert {
+                table,
+                columns: Vec::new(),
+                values: Vec::new(),
+                conflict: None,
+                returning,
+            });
+        }
         self.expect_symbol('(')?;
         let mut columns = vec![self.ident()?];
         while self.eat_symbol(',') {
@@ -2113,6 +2134,7 @@ fn describe(db: &MateoDB, table: &str) -> Result<QueryResult, SqlError> {
                 "primary_key": column.primary_key,
                 "not_null": column.not_null,
                 "unique": column.unique,
+                "default": column.default,
             })
         })
         .collect();
@@ -2389,6 +2411,7 @@ fn run_with(
                             unique: false,
                             check: None,
                             references: None,
+                            default: None,
                         })
                         .collect()
                 })
@@ -2593,6 +2616,13 @@ fn insert(
     let mut row = Map::new();
     for (column, value) in columns.into_iter().zip(values) {
         row.insert(column, value);
+    }
+    for column in &schema.columns {
+        if !row.contains_key(&column.name) {
+            if let Some(default) = &column.default {
+                row.insert(column.name.clone(), default.clone());
+            }
+        }
     }
     let row = Value::Object(row);
     let key = match row.get("id") {
@@ -4534,6 +4564,25 @@ mod tests {
             .unwrap();
         assert_eq!(result, QueryResult::Affected(1));
         assert_eq!(db.len("users"), 1);
+    }
+
+    #[test]
+    fn default_values() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE t (id TEXT PRIMARY KEY, status TEXT DEFAULT 'active', score INTEGER DEFAULT 0)")
+            .unwrap();
+        db.execute("INSERT INTO t (id) VALUES ('1')").unwrap();
+        let row = db.get("t", "1").unwrap();
+        assert_eq!(row.get("status"), Some(&json!("active")));
+        assert_eq!(row.get("score"), Some(&json!(0)));
+
+        db.execute("CREATE TABLE logs (message TEXT DEFAULT 'none', level INTEGER DEFAULT 1)")
+            .unwrap();
+        db.execute("INSERT INTO logs DEFAULT VALUES").unwrap();
+        assert_eq!(db.len("logs"), 1);
+        let row = db.get("logs", "row-1").unwrap();
+        assert_eq!(row.get("message"), Some(&json!("none")));
+        assert_eq!(row.get("level"), Some(&json!(1)));
     }
 
     #[test]

@@ -137,6 +137,8 @@ VALUES`, `SELECT` with `WHERE`/`AND`/`OR`, `INNER JOIN`, `LEFT JOIN`,
 Table aliases (`FROM users u`, `JOIN orders o ON ...`) and aggregate
 `FILTER (WHERE ...)`.
 
+Column `DEFAULT` values and `INSERT ... DEFAULT VALUES`.
+
 Scalar functions: `LOWER`, `UPPER`, `LENGTH`, `COALESCE`, `NULLIF`, `ABS` and `ROUND`.
 
 `CASE WHEN ... THEN ... ELSE ... END` expressions in projections.
