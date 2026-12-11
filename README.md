@@ -134,7 +134,8 @@ VALUES`, `SELECT` with `WHERE`/`AND`/`OR`, `INNER JOIN`, `LEFT JOIN`,
 
 `CASE WHEN ... THEN ... ELSE ... END` expressions in projections.
 
-Multi-column `GROUP BY a, b`, multi-column `ORDER BY a, b`,
+Multi-column `GROUP BY a, b`, multi-column `ORDER BY a, b [NULLS FIRST|LAST]`,
+`COUNT(DISTINCT col)` and other aggregate `DISTINCT` modifiers,
 `CREATE TABLE ... AS SELECT ...` and `ALTER TABLE ... RENAME TO ...`.
 
 Upserts: `INSERT ... ON CONFLICT (col) DO NOTHING | DO UPDATE SET ...`.

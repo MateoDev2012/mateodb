@@ -246,7 +246,7 @@ enum Statement {
         group_by: Vec<String>,
         having: Option<Condition>,
         distinct: bool,
-        order_by: Vec<(String, bool)>,
+        order_by: Vec<OrderSpec>,
         limit: Option<usize>,
         offset: Option<usize>,
     },
@@ -357,11 +357,13 @@ enum SelectItem {
     Aggregate {
         function: AggregateFn,
         column: Option<String>,
+        distinct: bool,
         alias: Option<String>,
     },
     Window {
         function: WindowFn,
         column: Option<String>,
+        distinct: bool,
         partition_by: Option<String>,
         order: Option<(String, bool)>,
         alias: Option<String>,
@@ -374,6 +376,13 @@ enum SelectItem {
 }
 
 type WindowSpec = (Option<String>, Option<(String, bool)>);
+
+#[derive(Debug, Clone)]
+struct OrderSpec {
+    column: String,
+    ascending: bool,
+    nulls_first: Option<bool>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum WindowFn {
@@ -1135,7 +1144,21 @@ impl Parser {
                     self.eat_keyword("ASC");
                     true
                 };
-                order_by.push((column, ascending));
+                let nulls_first = if self.eat_keyword("NULLS") {
+                    if self.eat_keyword("FIRST") {
+                        Some(true)
+                    } else {
+                        self.expect_keyword("LAST")?;
+                        Some(false)
+                    }
+                } else {
+                    None
+                };
+                order_by.push(OrderSpec {
+                    column,
+                    ascending,
+                    nulls_first,
+                });
                 if !self.eat_symbol(',') {
                     break;
                 }
@@ -1247,6 +1270,7 @@ impl Parser {
             if aggregate.is_some() || window.is_some() {
                 self.position += 1;
                 self.expect_symbol('(')?;
+                let distinct = self.eat_keyword("DISTINCT");
                 let empty_window_args =
                     window.is_some() && matches!(self.peek(), Some(Token::Symbol(')')));
                 let column = if self.eat_symbol('*') || empty_window_args {
@@ -1266,6 +1290,7 @@ impl Parser {
                     return Ok(SelectItem::Window {
                         function,
                         column,
+                        distinct,
                         partition_by,
                         order,
                         alias,
@@ -1278,6 +1303,7 @@ impl Parser {
                 return Ok(SelectItem::Aggregate {
                     function: aggregate.expect("checked above"),
                     column,
+                    distinct,
                     alias,
                 });
             }
@@ -2380,7 +2406,7 @@ fn select(
     group_by: &[String],
     having: Option<&Condition>,
     distinct: bool,
-    order_by: &[(String, bool)],
+    order_by: &[OrderSpec],
     limit: Option<usize>,
     offset: Option<usize>,
     ctes: &HashMap<String, Vec<Value>>,
@@ -2524,15 +2550,36 @@ fn select(
 
     if !order_by.is_empty() {
         rows.sort_by(|left, right| {
-            for (column, ascending) in order_by {
-                let ordering = compare_values(
-                    left.get(column).unwrap_or(&Value::Null),
-                    right.get(column).unwrap_or(&Value::Null),
-                );
-                let ordering = if *ascending {
-                    ordering
+            for spec in order_by {
+                let left_value = left.get(&spec.column).unwrap_or(&Value::Null);
+                let right_value = right.get(&spec.column).unwrap_or(&Value::Null);
+                let ordering = if left_value.is_null() || right_value.is_null() {
+                    let nulls_first = spec.nulls_first.unwrap_or(!spec.ascending);
+                    match (left_value.is_null(), right_value.is_null()) {
+                        (true, true) => Ordering::Equal,
+                        (true, false) => {
+                            if nulls_first {
+                                Ordering::Less
+                            } else {
+                                Ordering::Greater
+                            }
+                        }
+                        (false, true) => {
+                            if nulls_first {
+                                Ordering::Greater
+                            } else {
+                                Ordering::Less
+                            }
+                        }
+                        (false, false) => Ordering::Equal,
+                    }
                 } else {
-                    ordering.reverse()
+                    let ordering = compare_values(left_value, right_value);
+                    if spec.ascending {
+                        ordering
+                    } else {
+                        ordering.reverse()
+                    }
                 };
                 if ordering != Ordering::Equal {
                     return ordering;
@@ -2652,12 +2699,16 @@ fn aggregate_row(projection: &Projection, rows: &[Value]) -> Value {
                     SelectItem::Aggregate {
                         function,
                         column,
+                        distinct,
                         alias,
                     } => {
                         let key = alias
                             .clone()
                             .unwrap_or_else(|| aggregate_name(*function, column.as_deref()));
-                        out.insert(key, aggregate_value(*function, column.as_deref(), rows));
+                        out.insert(
+                            key,
+                            aggregate_value(*function, column.as_deref(), *distinct, rows),
+                        );
                     }
                     SelectItem::Case {
                         whens,
@@ -2699,6 +2750,7 @@ fn apply_windows(rows: &mut [Value], projection: &Projection) {
         let SelectItem::Window {
             function,
             column,
+            distinct,
             partition_by,
             order,
             alias,
@@ -2769,6 +2821,7 @@ fn apply_windows(rows: &mut [Value], projection: &Projection) {
                     WindowFn::Aggregate(aggregate) => aggregate_value(
                         *aggregate,
                         column.as_deref(),
+                        *distinct,
                         partition_values.as_deref().unwrap_or(&[]),
                     ),
                 };
@@ -2791,7 +2844,26 @@ fn aggregate_name(function: AggregateFn, column: Option<&str>) -> String {
     format!("{name}({})", column.unwrap_or("*"))
 }
 
-fn aggregate_value(function: AggregateFn, column: Option<&str>, rows: &[Value]) -> Value {
+fn aggregate_value(
+    function: AggregateFn,
+    column: Option<&str>,
+    distinct: bool,
+    rows: &[Value],
+) -> Value {
+    if distinct {
+        if let Some(column) = column {
+            let mut seen = std::collections::HashSet::new();
+            let deduped: Vec<Value> = rows
+                .iter()
+                .filter(|row| match row.get(column) {
+                    Some(value) if !value.is_null() => seen.insert(value.to_string()),
+                    _ => false,
+                })
+                .cloned()
+                .collect();
+            return aggregate_value(function, Some(column), false, &deduped);
+        }
+    }
     match function {
         AggregateFn::Count => {
             let count = match column {
@@ -3782,6 +3854,71 @@ mod tests {
                         json!({ "id": "3" }),
                         json!({ "id": "2" }),
                         json!({ "id": "1" })
+                    ]
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn aggregate_distinct() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE t (id, region)").unwrap();
+        for (id, region) in [("1", "north"), ("2", "north"), ("3", "south")] {
+            db.execute(&format!(
+                "INSERT INTO t (id, region) VALUES ('{id}', '{region}')"
+            ))
+            .unwrap();
+        }
+        let result = db
+            .execute("SELECT COUNT(DISTINCT region) AS regions, COUNT(*) AS rows FROM t")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows[0], json!({ "regions": 2, "rows": 3 }));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn order_by_nulls() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE t (id, v)").unwrap();
+        db.execute("INSERT INTO t (id, v) VALUES ('1', 2)").unwrap();
+        db.execute("INSERT INTO t (id, v) VALUES ('2', null)")
+            .unwrap();
+        db.execute("INSERT INTO t (id, v) VALUES ('3', 1)").unwrap();
+
+        let result = db
+            .execute("SELECT id FROM t ORDER BY v ASC NULLS FIRST")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(
+                    rows,
+                    vec![
+                        json!({ "id": "2" }),
+                        json!({ "id": "3" }),
+                        json!({ "id": "1" })
+                    ]
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let result = db
+            .execute("SELECT id FROM t ORDER BY v DESC NULLS LAST")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(
+                    rows,
+                    vec![
+                        json!({ "id": "1" }),
+                        json!({ "id": "3" }),
+                        json!({ "id": "2" })
                     ]
                 );
             }
