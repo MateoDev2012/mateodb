@@ -4325,11 +4325,11 @@ mod tests {
         }
 
         let result = db
-            .execute("SELECT ABS(-5) AS a, ROUND(3.14159, 2) AS r, NULLIF(name, 'Mateo') AS n FROM users WHERE id = '1'")
+            .execute("SELECT ABS(-5) AS a, ROUND(2.71828, 2) AS r, NULLIF(name, 'Mateo') AS n FROM users WHERE id = '1'")
             .unwrap();
         match result {
             QueryResult::Rows(rows) => {
-                assert_eq!(rows[0], json!({ "a": 5, "r": 3.14, "n": null }));
+                assert_eq!(rows[0], json!({ "a": 5, "r": 2.72, "n": null }));
             }
             other => panic!("unexpected result: {other:?}"),
         }
