@@ -285,10 +285,14 @@ enum Projection {
 
 #[derive(Debug, Clone)]
 enum SelectItem {
-    Column(String),
+    Column {
+        name: String,
+        alias: Option<String>,
+    },
     Aggregate {
         function: AggregateFn,
         column: Option<String>,
+        alias: Option<String>,
     },
 }
 
@@ -978,9 +982,24 @@ impl Parser {
                 Some(self.column_ref()?)
             };
             self.expect_symbol(')')?;
-            return Ok(SelectItem::Aggregate { function, column });
+            let alias = self.parse_alias()?;
+            return Ok(SelectItem::Aggregate {
+                function,
+                column,
+                alias,
+            });
         }
-        Ok(SelectItem::Column(self.column_ref()?))
+        let name = self.column_ref()?;
+        let alias = self.parse_alias()?;
+        Ok(SelectItem::Column { name, alias })
+    }
+
+    fn parse_alias(&mut self) -> Result<Option<String>, SqlError> {
+        if self.eat_keyword("AS") {
+            Ok(Some(self.ident()?))
+        } else {
+            Ok(None)
+        }
     }
 
     fn column_ref(&mut self) -> Result<String, SqlError> {
@@ -1941,9 +1960,9 @@ fn project(row: &Value, projection: &Projection) -> Value {
         Projection::Items(items) => {
             let mut out = Map::new();
             for item in items {
-                if let SelectItem::Column(column) = item {
-                    if let Some(value) = row.get(column) {
-                        out.insert(column.clone(), value.clone());
+                if let SelectItem::Column { name, alias } = item {
+                    if let Some(value) = row.get(name) {
+                        out.insert(alias.as_deref().unwrap_or(name).to_string(), value.clone());
                     }
                 }
             }
@@ -1959,16 +1978,20 @@ fn aggregate_row(projection: &Projection, rows: &[Value]) -> Value {
             let mut out = Map::new();
             for item in items {
                 match item {
-                    SelectItem::Column(column) => {
-                        if let Some(value) = rows.first().and_then(|row| row.get(column)) {
-                            out.insert(column.clone(), value.clone());
+                    SelectItem::Column { name, alias } => {
+                        if let Some(value) = rows.first().and_then(|row| row.get(name)) {
+                            out.insert(alias.as_deref().unwrap_or(name).to_string(), value.clone());
                         }
                     }
-                    SelectItem::Aggregate { function, column } => {
-                        out.insert(
-                            aggregate_name(*function, column.as_deref()),
-                            aggregate_value(*function, column.as_deref(), rows),
-                        );
+                    SelectItem::Aggregate {
+                        function,
+                        column,
+                        alias,
+                    } => {
+                        let key = alias
+                            .clone()
+                            .unwrap_or_else(|| aggregate_name(*function, column.as_deref()));
+                        out.insert(key, aggregate_value(*function, column.as_deref(), rows));
                     }
                 }
             }
@@ -2685,6 +2708,34 @@ mod tests {
             .execute("SELECT name FROM users WHERE NOT EXISTS (SELECT id FROM orders WHERE user_id = '1')")
             .unwrap();
         assert!(rows(result).is_empty());
+    }
+
+    #[test]
+    fn column_aliases() {
+        let mut db = database();
+        let result = db
+            .execute("SELECT name AS username, age AS years FROM users WHERE id = '1'")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows[0], json!({ "username": "Mateo", "years": 20 }));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        db.execute("CREATE TABLE sales (id, region, amount)")
+            .unwrap();
+        db.execute("INSERT INTO sales (id, region, amount) VALUES ('1', 'north', 10)")
+            .unwrap();
+        db.execute("INSERT INTO sales (id, region, amount) VALUES ('2', 'north', 5)")
+            .unwrap();
+        let result = db
+            .execute("SELECT region AS r, SUM(amount) AS total FROM sales GROUP BY region ORDER BY total")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => assert_eq!(rows[0], json!({ "r": "north", "total": 15 })),
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     #[test]
