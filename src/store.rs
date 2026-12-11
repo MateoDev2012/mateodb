@@ -63,12 +63,24 @@ pub struct MateoDB {
     key: Option<SecretKey>,
 }
 
+/// Isolation level used by a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IsolationLevel {
+    /// Reads see the latest committed state plus the transaction's writes.
+    ReadCommitted,
+    /// Reads see the snapshot captured at begin (repeatable read) and the
+    /// commit fails on write-write conflicts.
+    #[default]
+    Snapshot,
+}
+
 #[derive(Debug, Default)]
 struct ActiveTransaction {
     snapshot: HashMap<String, HashMap<String, Value>>,
     writes: HashMap<String, HashMap<String, Option<Value>>>,
     records: Vec<Value>,
     savepoints: Vec<Savepoint>,
+    level: IsolationLevel,
 }
 
 #[derive(Debug)]
@@ -194,10 +206,16 @@ impl MateoDB {
             {
                 return entry.as_ref();
             }
-            return transaction
-                .snapshot
-                .get(collection)
-                .and_then(|entries| entries.get(key));
+            return match transaction.level {
+                IsolationLevel::Snapshot => transaction
+                    .snapshot
+                    .get(collection)
+                    .and_then(|entries| entries.get(key)),
+                IsolationLevel::ReadCommitted => self
+                    .collections
+                    .get(collection)
+                    .and_then(|entries| entries.get(key)),
+            };
         }
         self.collections
             .get(collection)
@@ -274,11 +292,25 @@ impl MateoDB {
     ///
     /// Returns [MateoDBError::TransactionAlreadyActive] if one is already open.
     pub fn begin(&mut self) -> Result<()> {
+        self.begin_with(IsolationLevel::default())
+    }
+
+    /// Starts a transaction with an explicit isolation level.
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError::TransactionAlreadyActive] if one is already open.
+    pub fn begin_with(&mut self, level: IsolationLevel) -> Result<()> {
         if self.transaction.is_some() {
             return Err(MateoDBError::TransactionAlreadyActive);
         }
+        let snapshot = match level {
+            IsolationLevel::Snapshot => self.collections.clone(),
+            IsolationLevel::ReadCommitted => HashMap::new(),
+        };
         self.transaction = Some(ActiveTransaction {
-            snapshot: self.collections.clone(),
+            snapshot,
+            level,
             ..ActiveTransaction::default()
         });
         Ok(())
@@ -296,21 +328,23 @@ impl MateoDB {
             return Err(MateoDBError::NoActiveTransaction);
         };
 
-        for (collection, entries) in &transaction.writes {
-            for key in entries.keys() {
-                let current = self
-                    .collections
-                    .get(collection)
-                    .and_then(|map| map.get(key));
-                let expected = transaction
-                    .snapshot
-                    .get(collection)
-                    .and_then(|map| map.get(key));
-                if current != expected {
-                    return Err(MateoDBError::Conflict {
-                        collection: collection.clone(),
-                        key: key.clone(),
-                    });
+        if transaction.level == IsolationLevel::Snapshot {
+            for (collection, entries) in &transaction.writes {
+                for key in entries.keys() {
+                    let current = self
+                        .collections
+                        .get(collection)
+                        .and_then(|map| map.get(key));
+                    let expected = transaction
+                        .snapshot
+                        .get(collection)
+                        .and_then(|map| map.get(key));
+                    if current != expected {
+                        return Err(MateoDBError::Conflict {
+                            collection: collection.clone(),
+                            key: key.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -428,33 +462,37 @@ impl MateoDB {
         Ok(())
     }
 
+    fn visible_base(&self, collection: &str) -> Option<&HashMap<String, Value>> {
+        match &self.transaction {
+            Some(transaction) => match transaction.level {
+                IsolationLevel::Snapshot => transaction.snapshot.get(collection),
+                IsolationLevel::ReadCommitted => self.collections.get(collection),
+            },
+            None => self.collections.get(collection),
+        }
+    }
+
     /// Returns the sorted keys of a collection, including transaction writes.
     #[must_use]
     pub fn keys(&self, collection: &str) -> Vec<String> {
-        let mut keys: Vec<String> = match &self.transaction {
-            Some(transaction) => {
-                let mut merged: HashSet<String> = transaction
-                    .snapshot
-                    .get(collection)
-                    .map(|entries| entries.keys().cloned().collect())
-                    .unwrap_or_default();
-                if let Some(writes) = transaction.writes.get(collection) {
-                    for (key, value) in writes {
-                        if value.is_some() {
-                            merged.insert(key.clone());
-                        } else {
-                            merged.remove(key);
-                        }
-                    }
+        let mut merged: HashSet<String> = self
+            .visible_base(collection)
+            .map(|entries| entries.keys().cloned().collect())
+            .unwrap_or_default();
+        if let Some(writes) = self
+            .transaction
+            .as_ref()
+            .and_then(|transaction| transaction.writes.get(collection))
+        {
+            for (key, value) in writes {
+                if value.is_some() {
+                    merged.insert(key.clone());
+                } else {
+                    merged.remove(key);
                 }
-                merged.into_iter().collect()
             }
-            None => self
-                .collections
-                .get(collection)
-                .map(|entries| entries.keys().cloned().collect())
-                .unwrap_or_default(),
-        };
+        }
+        let mut keys: Vec<String> = merged.into_iter().collect();
         keys.sort();
         keys
     }
@@ -463,30 +501,23 @@ impl MateoDB {
     #[must_use]
     pub fn entries(&self, collection: &str) -> Vec<(&str, &Value)> {
         let mut merged: HashMap<&str, &Value> = HashMap::new();
-        match &self.transaction {
-            Some(transaction) => {
-                if let Some(snapshot) = transaction.snapshot.get(collection) {
-                    for (key, value) in snapshot {
-                        merged.insert(key.as_str(), value);
-                    }
-                }
-                if let Some(writes) = transaction.writes.get(collection) {
-                    for (key, value) in writes {
-                        match value {
-                            Some(value) => {
-                                merged.insert(key.as_str(), value);
-                            }
-                            None => {
-                                merged.remove(key.as_str());
-                            }
-                        }
-                    }
-                }
+        if let Some(base) = self.visible_base(collection) {
+            for (key, value) in base {
+                merged.insert(key.as_str(), value);
             }
-            None => {
-                if let Some(entries) = self.collections.get(collection) {
-                    for (key, value) in entries {
+        }
+        if let Some(writes) = self
+            .transaction
+            .as_ref()
+            .and_then(|transaction| transaction.writes.get(collection))
+        {
+            for (key, value) in writes {
+                match value {
+                    Some(value) => {
                         merged.insert(key.as_str(), value);
+                    }
+                    None => {
+                        merged.remove(key.as_str());
                     }
                 }
             }
@@ -499,26 +530,24 @@ impl MateoDB {
     /// Returns the number of documents in a collection.
     #[must_use]
     pub fn len(&self, collection: &str) -> usize {
-        match &self.transaction {
-            Some(transaction) => {
-                let mut visible: HashSet<&str> = transaction
-                    .snapshot
-                    .get(collection)
-                    .map(|entries| entries.keys().map(String::as_str).collect())
-                    .unwrap_or_default();
-                if let Some(writes) = transaction.writes.get(collection) {
-                    for (key, value) in writes {
-                        if value.is_some() {
-                            visible.insert(key.as_str());
-                        } else {
-                            visible.remove(key.as_str());
-                        }
-                    }
+        let mut visible: HashSet<&str> = self
+            .visible_base(collection)
+            .map(|entries| entries.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        if let Some(writes) = self
+            .transaction
+            .as_ref()
+            .and_then(|transaction| transaction.writes.get(collection))
+        {
+            for (key, value) in writes {
+                if value.is_some() {
+                    visible.insert(key.as_str());
+                } else {
+                    visible.remove(key.as_str());
                 }
-                visible.len()
             }
-            None => self.collections.get(collection).map_or(0, HashMap::len),
         }
+        visible.len()
     }
 
     /// Returns true when a collection has no documents.
@@ -530,20 +559,22 @@ impl MateoDB {
     /// Returns the sorted names of every non-empty collection.
     #[must_use]
     pub fn collections(&self) -> Vec<String> {
-        let mut names: Vec<String> = match &self.transaction {
-            Some(transaction) => {
-                let mut merged: HashSet<String> = transaction.snapshot.keys().cloned().collect();
-                for collection in transaction.writes.keys() {
-                    if self.len(collection) > 0 {
-                        merged.insert(collection.clone());
-                    } else {
-                        merged.remove(collection);
-                    }
-                }
-                merged.into_iter().collect()
+        let mut merged: HashSet<String> = match &self.transaction {
+            Some(transaction) if transaction.level == IsolationLevel::Snapshot => {
+                transaction.snapshot.keys().cloned().collect()
             }
-            None => self.collections.keys().cloned().collect(),
+            _ => self.collections.keys().cloned().collect(),
         };
+        if let Some(transaction) = &self.transaction {
+            for collection in transaction.writes.keys() {
+                if self.len(collection) > 0 {
+                    merged.insert(collection.clone());
+                } else {
+                    merged.remove(collection);
+                }
+            }
+        }
+        let mut names: Vec<String> = merged.into_iter().collect();
         names.sort();
         names
     }
@@ -1186,6 +1217,28 @@ mod tests {
         let db = MateoDB::open(&dir).unwrap();
         assert_eq!(db.get("c", "k"), Some(&json!({ "v": 1 })));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_committed_sees_external_changes() {
+        let mut db = MateoDB::in_memory();
+        db.set("c", "k", json!(1)).unwrap();
+
+        db.begin_with(IsolationLevel::ReadCommitted).unwrap();
+        db.collections
+            .entry("c".to_string())
+            .or_default()
+            .insert("k".to_string(), json!(2));
+        assert_eq!(db.get("c", "k"), Some(&json!(2)));
+        db.rollback().unwrap();
+
+        db.begin().unwrap();
+        db.collections
+            .entry("c".to_string())
+            .or_default()
+            .insert("k".to_string(), json!(3));
+        assert_eq!(db.get("c", "k"), Some(&json!(2)));
+        db.rollback().unwrap();
     }
 
     #[test]

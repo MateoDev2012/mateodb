@@ -16,6 +16,8 @@ All notable changes to this project are documented in this file.
   `release_savepoint`, plus SQL `BEGIN`, `COMMIT`, `ROLLBACK`,
   `SAVEPOINT`, `RELEASE SAVEPOINT` and `ROLLBACK TO SAVEPOINT`.
 - SQL `HAVING` for aggregate filters (`HAVING SUM(amount) > 10`).
+- Configurable isolation levels: `ReadCommitted` and `Snapshot`
+  (`MateoDB::begin_with`).
 
 ## 0.4.0 - 2026-12-10
 

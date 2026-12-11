@@ -50,4 +50,4 @@ pub use client::Client;
 pub use error::{MateoDBError, Result};
 pub use server::{run, ServerConfig};
 pub use sql::{execute as execute_sql, QueryResult, SqlError};
-pub use store::MateoDB;
+pub use store::{IsolationLevel, MateoDB};
