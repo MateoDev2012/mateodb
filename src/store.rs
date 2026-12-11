@@ -22,8 +22,11 @@ use crate::index::SecondaryIndex;
 use crate::pager::PageStore;
 
 const SNAPSHOT_FILE: &str = "snapshot.json";
-const WAL_FILE: &str = "wal.log";
-const WAL_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
+const WAL_PREFIX: &str = "wal-";
+const WAL_SUFFIX: &str = ".log";
+const WAL_FILE: &str = "wal-000001.log";
+const WAL_SEGMENT_BYTES: u64 = 1024 * 1024;
+const WAL_CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024;
 const SNAPSHOT_MANIFEST: &str = "snapshot.meta";
 const SNAPSHOT_POOL_PAGES: usize = 64;
 
@@ -58,6 +61,7 @@ pub struct MateoDB {
     path: Option<PathBuf>,
     collections: HashMap<String, HashMap<String, Value>>,
     wal: Option<File>,
+    wal_path: Option<PathBuf>,
     transaction: Option<ActiveTransaction>,
     indexes: HashMap<(String, String), SecondaryIndex>,
     key: Option<SecretKey>,
@@ -173,7 +177,14 @@ impl MateoDB {
             }
         };
 
-        let wal_path = path.join(WAL_FILE);
+        let mut segments = wal_segments(&path)?;
+        if segments.is_empty() {
+            segments.push(path.join(WAL_FILE));
+        }
+        let wal_path = segments
+            .last()
+            .cloned()
+            .expect("there is at least one WAL segment");
         let wal = OpenOptions::new()
             .create(true)
             .append(true)
@@ -184,11 +195,12 @@ impl MateoDB {
             path: Some(path),
             collections,
             wal: Some(wal),
+            wal_path: Some(wal_path),
             transaction: None,
             indexes: HashMap::new(),
             key,
         };
-        db.replay()?;
+        db.replay(&segments)?;
         Ok(db)
     }
 
@@ -651,16 +663,18 @@ impl MateoDB {
             }
         }
 
-        let wal_path = path.join(WAL_FILE);
         self.wal = None;
-        {
-            let _truncate = OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&wal_path)?;
+        for segment in wal_segments(&path)? {
+            fs::remove_file(segment)?;
         }
-        let wal = OpenOptions::new().append(true).read(true).open(&wal_path)?;
+        let wal_path = path.join(WAL_FILE);
+        let wal = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(&wal_path)?;
         self.wal = Some(wal);
+        self.wal_path = Some(wal_path);
         Ok(())
     }
 
@@ -686,7 +700,10 @@ impl MateoDB {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let size = fs::metadata(path.join(WAL_FILE)).map_or(0, |meta| meta.len());
+        let size: u64 = wal_segments(path)?
+            .iter()
+            .map(|segment| fs::metadata(segment).map_or(0, |meta| meta.len()))
+            .sum();
         if size >= WAL_CHECKPOINT_BYTES {
             self.compact()?;
         }
@@ -709,57 +726,77 @@ impl MateoDB {
             wal.write_all(&line)?;
             wal.sync_data()?;
         }
+        self.maybe_rotate()?;
         Ok(())
     }
 
-    fn replay(&mut self) -> Result<()> {
-        let Some(path) = &self.path else {
+    fn maybe_rotate(&mut self) -> Result<()> {
+        let Some(wal_path) = &self.wal_path else {
             return Ok(());
         };
-        let wal_path = path.join(WAL_FILE);
-        let contents = fs::read_to_string(&wal_path)?;
+        let size = fs::metadata(wal_path).map_or(0, |meta| meta.len());
+        if size < WAL_SEGMENT_BYTES {
+            return Ok(());
+        }
+        let next = next_segment_path(wal_path);
+        let wal = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(&next)?;
+        self.wal = Some(wal);
+        self.wal_path = Some(next);
+        Ok(())
+    }
+
+    fn replay(&mut self, segments: &[PathBuf]) -> Result<()> {
         // Records between tx_begin and tx_commit are applied atomically. An
         // unterminated transaction at the end of the log is discarded.
         let mut pending: Option<Vec<Value>> = None;
-        for (index, raw) in contents.split_inclusive('\n').enumerate() {
-            let Some(line) = raw.strip_suffix('\n') else {
-                // A crash can leave a partial trailing record: ignore it.
-                break;
-            };
-            if line.trim().is_empty() {
-                continue;
-            }
-            let parsed: Value =
-                serde_json::from_str(line).map_err(|err| MateoDBError::Corrupt {
-                    path: wal_path.clone(),
-                    line: index + 1,
-                    message: err.to_string(),
-                })?;
-            let record: Value = match parsed.get("enc").and_then(Value::as_str) {
-                Some(sealed) => {
-                    let plaintext =
-                        decrypt_bytes(self.key, sealed).map_err(|err| MateoDBError::Corrupt {
-                            path: wal_path.clone(),
-                            line: index + 1,
-                            message: err.to_string(),
-                        })?;
-                    serde_json::from_slice(&plaintext)?
+        for segment in segments {
+            let wal_path = segment.clone();
+            let contents = fs::read_to_string(&wal_path)?;
+            for (index, raw) in contents.split_inclusive('\n').enumerate() {
+                let Some(line) = raw.strip_suffix('\n') else {
+                    // A crash can leave a partial trailing record: ignore it.
+                    break;
+                };
+                if line.trim().is_empty() {
+                    continue;
                 }
-                None => parsed,
-            };
-            match record.get("op").and_then(Value::as_str) {
-                Some("tx_begin") => pending = Some(Vec::new()),
-                Some("tx_commit") => {
-                    if let Some(records) = pending.take() {
-                        for record in records {
-                            self.apply_record(&record);
+                let parsed: Value =
+                    serde_json::from_str(line).map_err(|err| MateoDBError::Corrupt {
+                        path: wal_path.clone(),
+                        line: index + 1,
+                        message: err.to_string(),
+                    })?;
+                let record: Value = match parsed.get("enc").and_then(Value::as_str) {
+                    Some(sealed) => {
+                        let plaintext = decrypt_bytes(self.key, sealed).map_err(|err| {
+                            MateoDBError::Corrupt {
+                                path: wal_path.clone(),
+                                line: index + 1,
+                                message: err.to_string(),
+                            }
+                        })?;
+                        serde_json::from_slice(&plaintext)?
+                    }
+                    None => parsed,
+                };
+                match record.get("op").and_then(Value::as_str) {
+                    Some("tx_begin") => pending = Some(Vec::new()),
+                    Some("tx_commit") => {
+                        if let Some(records) = pending.take() {
+                            for record in records {
+                                self.apply_record(&record);
+                            }
                         }
                     }
+                    _ => match pending.as_mut() {
+                        Some(records) => records.push(record),
+                        None => self.apply_record(&record),
+                    },
                 }
-                _ => match pending.as_mut() {
-                    Some(records) => records.push(record),
-                    None => self.apply_record(&record),
-                },
             }
         }
         Ok(())
@@ -800,6 +837,32 @@ impl MateoDB {
             self.collections.remove(collection);
         }
     }
+}
+
+fn wal_segments(directory: &Path) -> Result<Vec<PathBuf>> {
+    let mut segments: Vec<PathBuf> = fs::read_dir(directory)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(WAL_PREFIX) && name.ends_with(WAL_SUFFIX))
+        })
+        .collect();
+    segments.sort();
+    Ok(segments)
+}
+
+fn next_segment_path(current: &Path) -> PathBuf {
+    let number = current
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(WAL_PREFIX))
+        .and_then(|name| name.strip_suffix(WAL_SUFFIX))
+        .and_then(|number| number.parse::<u64>().ok())
+        .unwrap_or(1);
+    let next = number + 1;
+    current.with_file_name(format!("{WAL_PREFIX}{next:06}{WAL_SUFFIX}"))
 }
 
 fn read_manifest(path: &Path) -> Result<Option<(PageId, String, u64)>> {
@@ -1239,6 +1302,35 @@ mod tests {
             .insert("k".to_string(), json!(3));
         assert_eq!(db.get("c", "k"), Some(&json!(2)));
         db.rollback().unwrap();
+    }
+
+    #[test]
+    fn wal_rotates_into_segments() {
+        let dir = temp_dir("segments");
+        let mut db = MateoDB::open(&dir).unwrap();
+        let big = "y".repeat(600_000);
+        db.set("c", "a", json!(big)).unwrap();
+        db.set("c", "b", json!(big)).unwrap();
+
+        let segments = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with(WAL_PREFIX) && name.ends_with(WAL_SUFFIX)
+            })
+            .count();
+        assert!(
+            segments >= 2,
+            "expected WAL rotation, found {segments} segments"
+        );
+
+        drop(db);
+        let db = MateoDB::open(&dir).unwrap();
+        assert!(db.get("c", "a").is_some());
+        assert!(db.get("c", "b").is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
