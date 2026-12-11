@@ -26,12 +26,15 @@ const WAL_PREFIX: &str = "wal-";
 const WAL_SUFFIX: &str = ".log";
 const WAL_FILE: &str = "wal-000001.log";
 const SNAPSHOT_MANIFEST: &str = "snapshot.meta";
+/// Checkpoint deltas allowed before a full compaction rewrites the snapshot.
+const MAX_CHECKPOINT_DELTAS: usize = 16;
 
 /// Version of the on-disk snapshot format written by this build.
 ///
 /// Version 1 was the unversioned JSON payload; version 2 adds an explicit
-/// `format` field and persists secondary indexes alongside the collections.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 2;
+/// `format` field and persists secondary indexes alongside the collections;
+/// version 3 adds incremental checkpoint deltas on top of a base snapshot.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 3;
 
 /// Tunable storage settings.
 #[derive(Debug, Clone, Copy)]
@@ -207,18 +210,29 @@ impl MateoDB {
         let path = path.as_ref().to_path_buf();
         fs::create_dir_all(&path)?;
 
-        let (collections, indexes) = match read_manifest(&path)? {
+        let (collections, indexes, delta_records) = match read_manifest(&path)? {
             Some(manifest) => {
                 let mut pages =
                     PageStore::open(path.join(&manifest.file), options.buffer_pool_pages)?;
                 let raw = pages.read_blob(manifest.head)?;
                 let payload = decode_snapshot(key, &raw)?;
-                if payload.iter().all(u8::is_ascii_whitespace) {
+                let (collections, indexes) = if payload.iter().all(u8::is_ascii_whitespace) {
                     (HashMap::new(), HashMap::new())
                 } else {
                     let value: Value = serde_json::from_slice(&payload)?;
                     parse_snapshot(value)?
+                };
+                let mut records = Vec::new();
+                for head in &manifest.deltas {
+                    let raw = pages.read_blob(*head)?;
+                    let payload = decode_snapshot(key, &raw)?;
+                    if payload.iter().all(u8::is_ascii_whitespace) {
+                        continue;
+                    }
+                    let value: Value = serde_json::from_slice(&payload)?;
+                    records.extend(parse_delta(value)?);
                 }
+                (collections, indexes, records)
             }
             None => {
                 let snapshot_path = path.join(SNAPSHOT_FILE);
@@ -226,13 +240,14 @@ impl MateoDB {
                     let raw = fs::read(&snapshot_path)?;
                     let payload = decode_snapshot(key, &raw)?;
                     if payload.iter().all(u8::is_ascii_whitespace) {
-                        (HashMap::new(), HashMap::new())
+                        (HashMap::new(), HashMap::new(), Vec::new())
                     } else {
                         let value: Value = serde_json::from_slice(&payload)?;
-                        parse_snapshot(value)?
+                        let (collections, indexes) = parse_snapshot(value)?;
+                        (collections, indexes, Vec::new())
                     }
                 } else {
-                    (HashMap::new(), HashMap::new())
+                    (HashMap::new(), HashMap::new(), Vec::new())
                 }
             }
         };
@@ -261,6 +276,9 @@ impl MateoDB {
             options,
             key,
         };
+        for record in delta_records {
+            db.apply_record(&record);
+        }
         db.replay(&segments)?;
         Ok(db)
     }
@@ -750,18 +768,15 @@ impl MateoDB {
         };
         fs::rename(&tmp_path, path.join(&file_name))?;
 
-        let manifest_path = path.join(SNAPSHOT_MANIFEST);
-        let manifest_tmp = path.join(format!("{SNAPSHOT_MANIFEST}.tmp"));
-        fs::write(
-            &manifest_tmp,
-            serde_json::to_vec(&json!({
-                "file": file_name,
-                "head": head.0,
-                "seq": seq,
-                "format": SNAPSHOT_FORMAT_VERSION,
-            }))?,
+        write_manifest(
+            &path,
+            &SnapshotManifest {
+                head,
+                deltas: Vec::new(),
+                file: file_name.clone(),
+                seq,
+            },
         )?;
-        fs::rename(&manifest_tmp, &manifest_path)?;
 
         for entry in fs::read_dir(&path)? {
             let entry = entry?;
@@ -775,8 +790,48 @@ impl MateoDB {
             }
         }
 
+        self.truncate_wal(&path)?;
+        Ok(())
+    }
+
+    /// Folds the WAL into a checkpoint delta instead of rewriting the whole
+    /// snapshot.
+    ///
+    /// The delta records are appended to the active snapshot file and the
+    /// manifest lists them after the base snapshot. Replaying a delta twice is
+    /// harmless because every mutation is an idempotent set or delete, which
+    /// keeps the sequence crash safe: manifest first, WAL truncation after.
+    fn checkpoint_incremental(&mut self) -> Result<()> {
+        let Some(path) = self.path.clone() else {
+            return Ok(());
+        };
+        let Some(mut manifest) = read_manifest(&path)? else {
+            return self.compact();
+        };
+        let records = wal_records(&wal_segments(&path)?, self.key)?;
+        if records.is_empty() {
+            return Ok(());
+        }
+        let payload = encode_snapshot(
+            self.key,
+            &json!({ "format": SNAPSHOT_FORMAT_VERSION, "records": records }),
+        )?;
+        let head = {
+            let mut pages =
+                PageStore::open(path.join(&manifest.file), self.options.buffer_pool_pages)?;
+            let head = pages.write_blob(&payload)?;
+            pages.flush()?;
+            head
+        };
+        manifest.deltas.push(head);
+        write_manifest(&path, &manifest)?;
+        self.truncate_wal(&path)?;
+        Ok(())
+    }
+
+    fn truncate_wal(&mut self, path: &Path) -> Result<()> {
         self.wal = None;
-        for segment in wal_segments(&path)? {
+        for segment in wal_segments(path)? {
             fs::remove_file(segment)?;
         }
         let wal_path = path.join(WAL_FILE);
@@ -835,17 +890,23 @@ impl MateoDB {
     }
 
     fn maybe_checkpoint(&mut self) -> Result<()> {
-        let Some(path) = &self.path else {
+        let Some(path) = self.path.clone() else {
             return Ok(());
         };
-        let size: u64 = wal_segments(path)?
+        let size: u64 = wal_segments(&path)?
             .iter()
             .map(|segment| fs::metadata(segment).map_or(0, |meta| meta.len()))
             .sum();
-        if size >= self.options.checkpoint_bytes {
-            self.compact()?;
+        if size < self.options.checkpoint_bytes {
+            return Ok(());
         }
-        Ok(())
+        let can_extend = read_manifest(&path)?
+            .is_some_and(|manifest| manifest.deltas.len() < MAX_CHECKPOINT_DELTAS);
+        if can_extend {
+            self.checkpoint_incremental()
+        } else {
+            self.compact()
+        }
     }
 
     /// Applies a row change to every cached index of the collection.
@@ -913,54 +974,8 @@ impl MateoDB {
     }
 
     fn replay(&mut self, segments: &[PathBuf]) -> Result<()> {
-        // Records between tx_begin and tx_commit are applied atomically. An
-        // unterminated transaction at the end of the log is discarded.
-        let mut pending: Option<Vec<Value>> = None;
-        for segment in segments {
-            let wal_path = segment.clone();
-            let contents = fs::read_to_string(&wal_path)?;
-            for (index, raw) in contents.split_inclusive('\n').enumerate() {
-                let Some(line) = raw.strip_suffix('\n') else {
-                    // A crash can leave a partial trailing record: ignore it.
-                    break;
-                };
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let parsed: Value =
-                    serde_json::from_str(line).map_err(|err| MateoDBError::Corrupt {
-                        path: wal_path.clone(),
-                        line: index + 1,
-                        message: err.to_string(),
-                    })?;
-                let record: Value = match parsed.get("enc").and_then(Value::as_str) {
-                    Some(sealed) => {
-                        let plaintext = decrypt_bytes(self.key, sealed).map_err(|err| {
-                            MateoDBError::Corrupt {
-                                path: wal_path.clone(),
-                                line: index + 1,
-                                message: err.to_string(),
-                            }
-                        })?;
-                        serde_json::from_slice(&plaintext)?
-                    }
-                    None => parsed,
-                };
-                match record.get("op").and_then(Value::as_str) {
-                    Some("tx_begin") => pending = Some(Vec::new()),
-                    Some("tx_commit") => {
-                        if let Some(records) = pending.take() {
-                            for record in records {
-                                self.apply_record(&record);
-                            }
-                        }
-                    }
-                    _ => match pending.as_mut() {
-                        Some(records) => records.push(record),
-                        None => self.apply_record(&record),
-                    },
-                }
-            }
+        for record in wal_records(segments, self.key)? {
+            self.apply_record(&record);
         }
         Ok(())
     }
@@ -1030,6 +1045,59 @@ fn wal_segments(directory: &Path) -> Result<Vec<PathBuf>> {
     Ok(segments)
 }
 
+/// Reads every WAL segment and returns the mutations that a replay would
+/// apply, in order: committed transactions are flattened and an unterminated
+/// transaction at the end of the log is discarded.
+fn wal_records(segments: &[PathBuf], key: Option<SecretKey>) -> Result<Vec<Value>> {
+    let mut applied = Vec::new();
+    // Records between tx_begin and tx_commit are applied atomically.
+    let mut pending: Option<Vec<Value>> = None;
+    for segment in segments {
+        let wal_path = segment.clone();
+        let contents = fs::read_to_string(&wal_path)?;
+        for (index, raw) in contents.split_inclusive('\n').enumerate() {
+            let Some(line) = raw.strip_suffix('\n') else {
+                // A crash can leave a partial trailing record: ignore it.
+                break;
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parsed: Value =
+                serde_json::from_str(line).map_err(|err| MateoDBError::Corrupt {
+                    path: wal_path.clone(),
+                    line: index + 1,
+                    message: err.to_string(),
+                })?;
+            let record: Value = match parsed.get("enc").and_then(Value::as_str) {
+                Some(sealed) => {
+                    let plaintext =
+                        decrypt_bytes(key, sealed).map_err(|err| MateoDBError::Corrupt {
+                            path: wal_path.clone(),
+                            line: index + 1,
+                            message: err.to_string(),
+                        })?;
+                    serde_json::from_slice(&plaintext)?
+                }
+                None => parsed,
+            };
+            match record.get("op").and_then(Value::as_str) {
+                Some("tx_begin") => pending = Some(Vec::new()),
+                Some("tx_commit") => {
+                    if let Some(records) = pending.take() {
+                        applied.extend(records);
+                    }
+                }
+                _ => match pending.as_mut() {
+                    Some(records) => records.push(record),
+                    None => applied.push(record),
+                },
+            }
+        }
+    }
+    Ok(applied)
+}
+
 fn next_segment_path(current: &Path) -> PathBuf {
     let number = current
         .file_name()
@@ -1045,6 +1113,8 @@ fn next_segment_path(current: &Path) -> PathBuf {
 #[derive(Debug, Clone)]
 struct SnapshotManifest {
     head: PageId,
+    /// Checkpoint deltas applied on top of the base snapshot, in order.
+    deltas: Vec<PageId>,
     file: String,
     seq: u64,
 }
@@ -1074,11 +1144,34 @@ fn read_manifest(path: &Path) -> Result<Option<SnapshotManifest>> {
             "snapshot format {format} is newer than the supported format {SNAPSHOT_FORMAT_VERSION}"
         )));
     }
+    let deltas = value
+        .get("deltas")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_u64).map(PageId).collect())
+        .unwrap_or_default();
     Ok(Some(SnapshotManifest {
         head: PageId(head),
+        deltas,
         file: file.to_string(),
         seq,
     }))
+}
+
+fn write_manifest(path: &Path, manifest: &SnapshotManifest) -> Result<()> {
+    let manifest_path = path.join(SNAPSHOT_MANIFEST);
+    let manifest_tmp = path.join(format!("{SNAPSHOT_MANIFEST}.tmp"));
+    fs::write(
+        &manifest_tmp,
+        serde_json::to_vec(&json!({
+            "file": manifest.file,
+            "head": manifest.head.0,
+            "seq": manifest.seq,
+            "format": SNAPSHOT_FORMAT_VERSION,
+            "deltas": manifest.deltas.iter().map(|id| id.0).collect::<Vec<_>>(),
+        }))?,
+    )?;
+    fs::rename(&manifest_tmp, &manifest_path)?;
+    Ok(())
 }
 
 fn invalid_data(message: &str) -> MateoDBError {
@@ -1216,6 +1309,23 @@ fn parse_snapshot(value: Value) -> Result<(Collections, IndexCache)> {
         serde_json::from_value(collections)?,
         parse_indexes(value.get("indexes")),
     ))
+}
+
+fn parse_delta(value: Value) -> Result<Vec<Value>> {
+    let format = value
+        .get("format")
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::from(SNAPSHOT_FORMAT_VERSION));
+    if format > u64::from(SNAPSHOT_FORMAT_VERSION) {
+        return Err(MateoDBError::Format(format!(
+            "checkpoint delta format {format} is newer than the supported format {SNAPSHOT_FORMAT_VERSION}"
+        )));
+    }
+    Ok(value
+        .get("records")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
 }
 
 fn indexes_to_value(indexes: &IndexCache) -> Value {
@@ -1584,6 +1694,50 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(MateoDB::open(&dir), Err(MateoDBError::Format(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_checkpoints_accumulate_and_replay() {
+        let dir = temp_dir("incremental");
+        let options = StorageOptions {
+            checkpoint_bytes: 200,
+            ..StorageOptions::default()
+        };
+        {
+            let mut db = MateoDB::open_with_options(&dir, options).unwrap();
+            db.set("c", "k1", json!("a".repeat(300))).unwrap();
+            db.set("c", "k2", json!("b".repeat(300))).unwrap();
+            db.set("c", "k3", json!("c".repeat(300))).unwrap();
+            let manifest = read_manifest(&dir).unwrap().unwrap();
+            assert_eq!(manifest.deltas.len(), 2);
+            assert_eq!(fs::metadata(dir.join(WAL_FILE)).unwrap().len(), 0);
+        }
+        let db = MateoDB::open(&dir).unwrap();
+        assert_eq!(db.len("c"), 3);
+        for key in ["k1", "k2", "k3"] {
+            assert!(db.get("c", key).is_some(), "missing {key}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_collapses_checkpoint_deltas() {
+        let dir = temp_dir("incremental-compact");
+        let options = StorageOptions {
+            checkpoint_bytes: 200,
+            ..StorageOptions::default()
+        };
+        let mut db = MateoDB::open_with_options(&dir, options).unwrap();
+        db.set("c", "k1", json!("a".repeat(300))).unwrap();
+        db.set("c", "k2", json!("b".repeat(300))).unwrap();
+        assert!(!read_manifest(&dir).unwrap().unwrap().deltas.is_empty());
+        db.compact().unwrap();
+        assert!(read_manifest(&dir).unwrap().unwrap().deltas.is_empty());
+        drop(db);
+        let db = MateoDB::open(&dir).unwrap();
+        assert!(db.get("c", "k1").is_some());
+        assert!(db.get("c", "k2").is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 

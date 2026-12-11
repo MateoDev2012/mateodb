@@ -132,9 +132,10 @@ On open, `replay` reads the segments in sorted order:
 
 ```
 open(dir)
-  -> read snapshot manifest, load head blob, decode snapshot
+  -> read snapshot manifest, load base blob, decode snapshot
+  -> apply every checkpoint delta listed in the manifest, in order
   -> find WAL segments (sorted), open the last one for append
-  -> replay every segment on top of the snapshot
+  -> replay every segment on top of the snapshot + deltas
 ```
 
 #### Snapshots, manifest and copy-on-write rotation
@@ -149,8 +150,8 @@ WAL. It is rejected while a transaction is open.
 4. `fs::rename` the temporary file to `snapshot-{seq}.pages` (atomic on the same
    filesystem).
 5. Write `snapshot.meta.tmp` containing
-   `{"file":..., "head":..., "seq":..., "format":2}` and rename it to
-   `snapshot.meta`.
+   `{"file":..., "head":..., "seq":..., "format":3, "deltas":[]}` and rename
+   it to `snapshot.meta`.
 6. Delete every other `snapshot-*.pages` file.
 7. Close the WAL, delete all WAL segments, and open a fresh `wal-000001.log`.
 
@@ -162,14 +163,40 @@ is the copy-on-write rotation of the durable state.
 On open, the manifest is authoritative: it provides the snapshot file name and
 the head page. A legacy `snapshot.json` is still read when no manifest exists.
 
+#### Incremental checkpoints
+
+When the WAL reaches `checkpoint_bytes` and a base snapshot already exists,
+`maybe_checkpoint` folds the log into a **delta** instead of rewriting the
+whole snapshot:
+
+1. Read the WAL segments and flatten committed transactions into their
+   mutation records (`wal_records`).
+2. Encode `{"format":3,"records":[...]}` (compressed/encrypted like any
+   snapshot) and append it to the **active snapshot file** through a
+   `PageStore`.
+3. Atomically rewrite `snapshot.meta` keeping the base `head` and appending
+   the new delta page id to `deltas`.
+4. Truncate the WAL.
+
+On open, the base snapshot is loaded and every delta is replayed in order
+before the remaining WAL, so the state is exactly the same as a full replay.
+Re-applying a record is harmless (sets and deletes are idempotent), which makes
+the sequence crash safe: if the process dies after step 3 but before step 4,
+the WAL records are simply applied twice on the next open.
+
+Deltas accumulate in the same file until `MAX_CHECKPOINT_DELTAS` (16) is
+reached; the next checkpoint then runs a full `compact()`, which rewrites the
+base, resets `deltas`, rotates the file and reclaims the space of the old
+pages.
+
 #### Format versioning
 
 `SNAPSHOT_FORMAT_VERSION` is the format written by this build (currently
-`2`: an explicit `format` field plus persisted secondary indexes). Both the
-manifest and the snapshot payload carry it. A payload or manifest without a
-`format` field is treated as version 1 and still loads; a version newer than
-the supported one is rejected with `MateoDBError::Format` instead of being
-misread.
+`3`: an explicit `format` field, persisted secondary indexes and checkpoint
+deltas). The manifest, the base snapshot and each delta carry it. A payload or
+manifest without a `format` field is treated as version 1 and still loads; a
+version newer than the supported one is rejected with `MateoDBError::Format`
+instead of being misread.
 
 #### Snapshot encode/decode
 

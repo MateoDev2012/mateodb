@@ -20,6 +20,10 @@ All notable changes to this project are documented in this file.
 - `StorageOptions` (buffer pool pages, checkpoint and WAL segment thresholds)
   with `MateoDB::open_with_options`, and `MateoDB::storage_stats` reporting
   WAL and snapshot sizes.
+- Incremental checkpoints: when the WAL threshold is reached the log is folded
+  into a delta appended to the active snapshot instead of rewriting the whole
+  snapshot. Deltas are replayed on open and collapsed by a full compaction
+  every 16 checkpoints.
 
 - Savepoints: `MateoDB::savepoint`, `rollback_to_savepoint` and
   `release_savepoint`, plus SQL `BEGIN`, `COMMIT`, `ROLLBACK`,
