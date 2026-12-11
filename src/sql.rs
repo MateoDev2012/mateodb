@@ -23,6 +23,7 @@ use crate::store::MateoDB;
 
 const SCHEMA_COLLECTION: &str = "_schema";
 const INDEX_COLLECTION: &str = "_indexes";
+const VIEW_COLLECTION: &str = "_views";
 const META_COLLECTION: &str = "_meta";
 
 /// Error produced while parsing or running SQL.
@@ -201,6 +202,20 @@ fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
     Ok(tokens)
 }
 
+fn render_tokens(tokens: &[Token]) -> String {
+    tokens
+        .iter()
+        .map(|token| match token {
+            Token::Word(word) => word.clone(),
+            Token::Number(number) => number_value(*number).to_string(),
+            Token::Str(value) => format!("'{}'", value.replace('\'', "''")),
+            Token::Symbol(symbol) => symbol.to_string(),
+            Token::Op(op) => op.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 // ---------------------------------------------------------------------------
 // AST
 // ---------------------------------------------------------------------------
@@ -282,6 +297,14 @@ enum Statement {
     With {
         ctes: Vec<(String, Statement)>,
         query: Box<Statement>,
+    },
+    CreateView {
+        name: String,
+        sql: String,
+    },
+    DropView {
+        name: String,
+        if_exists: bool,
     },
     Begin,
     Commit,
@@ -753,6 +776,19 @@ impl Parser {
             self.expect_keyword("INDEX")?;
             return self.parse_create_index(true);
         }
+        if self.eat_keyword("VIEW") {
+            let name = self.ident()?;
+            self.expect_keyword("AS")?;
+            if self.tokens[self.position..]
+                .iter()
+                .any(|token| matches!(token, Token::Word(word) if word.eq_ignore_ascii_case(&name)))
+            {
+                return Err(self.error("recursive views are not supported"));
+            }
+            let sql = render_tokens(&self.tokens[self.position..]);
+            self.position = self.tokens.len();
+            return Ok(Statement::CreateView { name, sql });
+        }
         self.expect_keyword("TABLE")?;
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.ident()?;
@@ -823,7 +859,14 @@ impl Parser {
                 if_exists,
             });
         }
-        Err(self.error("expected TABLE or INDEX after DROP"))
+        if self.eat_keyword("VIEW") {
+            let if_exists = self.parse_if_exists()?;
+            return Ok(Statement::DropView {
+                name: self.ident()?,
+                if_exists,
+            });
+        }
+        Err(self.error("expected TABLE, INDEX or VIEW after DROP"))
     }
 
     fn parse_alter(&mut self) -> Result<Statement, SqlError> {
@@ -1499,6 +1542,24 @@ fn drop_index(db: &mut MateoDB, name: &str, if_exists: bool) -> Result<QueryResu
     Ok(QueryResult::Ok)
 }
 
+fn create_view(db: &mut MateoDB, name: &str, sql: &str) -> Result<QueryResult, SqlError> {
+    if db.get(VIEW_COLLECTION, name).is_some() {
+        return Err(SqlError::Execution(format!("view {name} already exists")));
+    }
+    db.set(VIEW_COLLECTION, name, json!(sql))?;
+    Ok(QueryResult::Ok)
+}
+
+fn drop_view(db: &mut MateoDB, name: &str, if_exists: bool) -> Result<QueryResult, SqlError> {
+    if !db.delete(VIEW_COLLECTION, name)? {
+        if if_exists {
+            return Ok(QueryResult::Ok);
+        }
+        return Err(SqlError::Execution(format!("view {name} does not exist")));
+    }
+    Ok(QueryResult::Ok)
+}
+
 fn drop_column(db: &mut MateoDB, table: &str, column: &str) -> Result<QueryResult, SqlError> {
     let mut schema = load_schema(db, table)?;
     let before = schema.columns.len();
@@ -1548,11 +1609,16 @@ fn rename_column(
 }
 
 fn show_tables(db: &MateoDB) -> Result<QueryResult, SqlError> {
-    let rows: Vec<Value> = db
+    let mut rows: Vec<Value> = db
         .entries(SCHEMA_COLLECTION)
         .into_iter()
-        .map(|(name, _)| json!({ "table": name }))
+        .map(|(name, _)| json!({ "table": name, "kind": "table" }))
         .collect();
+    rows.extend(
+        db.entries(VIEW_COLLECTION)
+            .into_iter()
+            .map(|(name, _)| json!({ "table": name, "kind": "view" })),
+    );
     Ok(QueryResult::Rows(rows))
 }
 
@@ -1763,6 +1829,8 @@ fn run_with(
         } => create_index(db, &name, &table, columns, unique, if_not_exists),
         Statement::DropTable { name, if_exists } => drop_table(db, &name, if_exists),
         Statement::DropIndex { name, if_exists } => drop_index(db, &name, if_exists),
+        Statement::CreateView { name, sql } => create_view(db, &name, &sql),
+        Statement::DropView { name, if_exists } => drop_view(db, &name, if_exists),
         Statement::AlterTableAddColumn { table, column } => add_column(db, &table, column),
         Statement::AlterTableDropColumn { table, column } => drop_column(db, &table, &column),
         Statement::AlterTableRenameColumn { table, from, to } => {
@@ -2023,9 +2091,14 @@ fn select(
     offset: Option<usize>,
     ctes: &HashMap<String, Vec<Value>>,
 ) -> Result<QueryResult, SqlError> {
-    if !ctes.contains_key(table) {
+    let view_sql = if ctes.contains_key(table) {
+        None
+    } else if let Some(sql) = db.get(VIEW_COLLECTION, table).and_then(Value::as_str) {
+        Some(sql.to_string())
+    } else {
         ensure_table(db, table)?;
-    }
+        None
+    };
 
     let resolved_filter = match filter {
         Some(condition) => Some(resolve_condition(db, condition.clone(), ctes)?),
@@ -2035,6 +2108,11 @@ fn select(
 
     let base_rows: Vec<Value> = if let Some(rows) = ctes.get(table) {
         rows.clone()
+    } else if let Some(sql) = view_sql {
+        match execute(db, &sql)? {
+            QueryResult::Rows(rows) => rows,
+            _ => return Err(SqlError::Execution("view must be a SELECT".to_string())),
+        }
     } else {
         let indexed = has_declared_index(db, table, filter);
         match plan(filter, db.in_transaction(), indexed) {
@@ -2067,6 +2145,17 @@ fn select(
     for join in joins {
         let right_rows: Vec<Value> = if let Some(rows) = ctes.get(&join.table) {
             rows.iter().map(|row| qualify(&join.table, row)).collect()
+        } else if let Some(sql) = db
+            .get(VIEW_COLLECTION, &join.table)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            match execute(db, &sql)? {
+                QueryResult::Rows(rows) => {
+                    rows.iter().map(|row| qualify(&join.table, row)).collect()
+                }
+                _ => return Err(SqlError::Execution("view must be a SELECT".to_string())),
+            }
         } else {
             ensure_table(db, &join.table)?;
             db.entries(&join.table)
@@ -3031,6 +3120,30 @@ mod tests {
             QueryResult::Rows(rows) => assert_eq!(rows[0], json!({ "n": 3 })),
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn views() {
+        let mut db = database();
+        db.execute("CREATE VIEW adult_names AS SELECT name FROM users WHERE age >= 18")
+            .unwrap();
+        let result = db
+            .execute("SELECT name FROM adult_names ORDER BY name")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(
+                    rows,
+                    vec![json!({ "name": "Ada" }), json!({ "name": "Mateo" })]
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+        db.execute("DROP VIEW adult_names").unwrap();
+        assert!(matches!(
+            db.execute("DROP VIEW adult_names"),
+            Err(SqlError::Execution(_))
+        ));
     }
 
     #[test]

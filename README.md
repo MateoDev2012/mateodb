@@ -136,6 +136,8 @@ Subqueries in `WHERE`: `IN (SELECT ...)` and `[NOT] EXISTS (SELECT ...)`.
 
 Common table expressions (`WITH name AS (SELECT ...)`, including chained CTEs).
 
+Views: `CREATE VIEW name AS SELECT ...`, usable in `FROM`/`JOIN`, and `DROP VIEW`.
+
 Column aliases with `AS` (`SELECT name AS username, SUM(amount) AS total`).
 
 DDL and indexes (with `IF [NOT] EXISTS`, `ALTER TABLE ... DROP/RENAME COLUMN`,
