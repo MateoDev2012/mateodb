@@ -12,6 +12,7 @@
 //! id column when present, otherwise by a generated key.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt;
 
 use serde_json::{json, Map, Value};
@@ -277,6 +278,10 @@ enum Statement {
         left: Box<Statement>,
         op: SetOp,
         right: Box<Statement>,
+    },
+    With {
+        ctes: Vec<(String, Statement)>,
+        query: Box<Statement>,
     },
     Begin,
     Commit,
@@ -643,6 +648,27 @@ impl Parser {
             "CREATE" => self.parse_create()?,
             "INSERT" => self.parse_insert()?,
             "SELECT" => self.parse_query()?,
+            "WITH" => {
+                let mut ctes = Vec::new();
+                loop {
+                    let name = self.ident()?;
+                    self.expect_keyword("AS")?;
+                    self.expect_symbol('(')?;
+                    self.expect_keyword("SELECT")?;
+                    let query = self.parse_query()?;
+                    self.expect_symbol(')')?;
+                    ctes.push((name, query));
+                    if !self.eat_symbol(',') {
+                        break;
+                    }
+                }
+                self.expect_keyword("SELECT")?;
+                let query = self.parse_query()?;
+                Statement::With {
+                    ctes,
+                    query: Box::new(query),
+                }
+            }
             "UPDATE" => self.parse_update()?,
             "DELETE" => self.parse_delete()?,
             "DROP" => self.parse_drop()?,
@@ -1340,14 +1366,18 @@ fn number_value(number: f64) -> Value {
 // Execution
 // ---------------------------------------------------------------------------
 
-fn resolve_condition(db: &mut MateoDB, condition: Condition) -> Result<Condition, SqlError> {
+fn resolve_condition(
+    db: &mut MateoDB,
+    condition: Condition,
+    ctes: &HashMap<String, Vec<Value>>,
+) -> Result<Condition, SqlError> {
     Ok(match condition {
         Condition::InSubquery {
             column,
             statement,
             negated,
         } => {
-            let result = run(db, *statement)?;
+            let result = run_with(db, *statement, ctes)?;
             let values = match result {
                 QueryResult::Rows(rows) => rows
                     .into_iter()
@@ -1367,17 +1397,17 @@ fn resolve_condition(db: &mut MateoDB, condition: Condition) -> Result<Condition
             }
         }
         Condition::Exists { statement, negated } => {
-            let result = run(db, *statement)?;
+            let result = run_with(db, *statement, ctes)?;
             let exists = matches!(result, QueryResult::Rows(rows) if !rows.is_empty());
             Condition::Constant(exists != negated)
         }
         Condition::And(left, right) => Condition::And(
-            Box::new(resolve_condition(db, *left)?),
-            Box::new(resolve_condition(db, *right)?),
+            Box::new(resolve_condition(db, *left, ctes)?),
+            Box::new(resolve_condition(db, *right, ctes)?),
         ),
         Condition::Or(left, right) => Condition::Or(
-            Box::new(resolve_condition(db, *left)?),
-            Box::new(resolve_condition(db, *right)?),
+            Box::new(resolve_condition(db, *left, ctes)?),
+            Box::new(resolve_condition(db, *right, ctes)?),
         ),
         other => other,
     })
@@ -1655,7 +1685,34 @@ fn explain(db: &MateoDB, statement: &Statement) -> Result<QueryResult, SqlError>
 }
 
 fn run(db: &mut MateoDB, statement: Statement) -> Result<QueryResult, SqlError> {
+    run_with(db, statement, &HashMap::new())
+}
+
+fn run_with(
+    db: &mut MateoDB,
+    statement: Statement,
+    ctes: &HashMap<String, Vec<Value>>,
+) -> Result<QueryResult, SqlError> {
     match statement {
+        Statement::With {
+            ctes: definitions,
+            query,
+        } => {
+            let mut context = HashMap::new();
+            for (name, definition) in definitions {
+                let result = run_with(db, definition, &context)?;
+                let rows = match result {
+                    QueryResult::Rows(rows) => rows,
+                    _ => {
+                        return Err(SqlError::Execution(
+                            "CTE must be a SELECT statement".to_string(),
+                        ))
+                    }
+                };
+                context.insert(name, rows);
+            }
+            run_with(db, *query, &context)
+        }
         Statement::CreateTable {
             name,
             columns,
@@ -1689,6 +1746,7 @@ fn run(db: &mut MateoDB, statement: Statement) -> Result<QueryResult, SqlError> 
             order_by,
             limit,
             offset,
+            ctes,
         ),
         Statement::Update {
             table,
@@ -1715,8 +1773,8 @@ fn run(db: &mut MateoDB, statement: Statement) -> Result<QueryResult, SqlError> 
         Statement::Truncate { table } => truncate(db, &table),
         Statement::Explain(statement) => explain(db, &statement),
         Statement::Compound { left, op, right } => {
-            let left = run(db, *left)?;
-            let right = run(db, *right)?;
+            let left = run_with(db, *left, ctes)?;
+            let right = run_with(db, *right, ctes)?;
             let (QueryResult::Rows(mut left_rows), QueryResult::Rows(right_rows)) = (left, right)
             else {
                 return Err(SqlError::Execution(
@@ -1963,49 +2021,59 @@ fn select(
     order_by: Option<(String, bool)>,
     limit: Option<usize>,
     offset: Option<usize>,
+    ctes: &HashMap<String, Vec<Value>>,
 ) -> Result<QueryResult, SqlError> {
-    ensure_table(db, table)?;
+    if !ctes.contains_key(table) {
+        ensure_table(db, table)?;
+    }
 
     let resolved_filter = match filter {
-        Some(condition) => Some(resolve_condition(db, condition.clone())?),
+        Some(condition) => Some(resolve_condition(db, condition.clone(), ctes)?),
         None => None,
     };
     let filter = resolved_filter.as_ref();
 
-    let indexed = has_declared_index(db, table, filter);
-    let base_rows: Vec<Value> = match plan(filter, db.in_transaction(), indexed) {
-        Plan::Index { column, op, value } if joins.is_empty() => {
-            let keys: Vec<String> = {
-                let index = db.ensure_index(table, &column);
-                match op {
-                    Comparison::Eq => index.exact(std::slice::from_ref(&value)),
-                    Comparison::Lt => index.less_than(&value, false),
-                    Comparison::LtEq => index.less_than(&value, true),
-                    Comparison::Gt => index.greater_than(&value, false),
-                    Comparison::GtEq => index.greater_than(&value, true),
-                    Comparison::NotEq => Vec::new(),
-                }
-            };
-            keys.iter()
-                .filter_map(|key| db.get(table, key).cloned())
-                .collect()
+    let base_rows: Vec<Value> = if let Some(rows) = ctes.get(table) {
+        rows.clone()
+    } else {
+        let indexed = has_declared_index(db, table, filter);
+        match plan(filter, db.in_transaction(), indexed) {
+            Plan::Index { column, op, value } if joins.is_empty() => {
+                let keys: Vec<String> = {
+                    let index = db.ensure_index(table, &column);
+                    match op {
+                        Comparison::Eq => index.exact(std::slice::from_ref(&value)),
+                        Comparison::Lt => index.less_than(&value, false),
+                        Comparison::LtEq => index.less_than(&value, true),
+                        Comparison::Gt => index.greater_than(&value, false),
+                        Comparison::GtEq => index.greater_than(&value, true),
+                        Comparison::NotEq => Vec::new(),
+                    }
+                };
+                keys.iter()
+                    .filter_map(|key| db.get(table, key).cloned())
+                    .collect()
+            }
+            _ => db
+                .entries(table)
+                .into_iter()
+                .map(|(_, value)| value.clone())
+                .collect(),
         }
-        _ => db
-            .entries(table)
-            .into_iter()
-            .map(|(_, value)| value.clone())
-            .collect(),
     };
 
     let mut rows: Vec<Value> = base_rows.iter().map(|row| qualify(table, row)).collect();
 
     for join in joins {
-        ensure_table(db, &join.table)?;
-        let right_rows: Vec<Value> = db
-            .entries(&join.table)
-            .into_iter()
-            .map(|(_, value)| qualify(&join.table, value))
-            .collect();
+        let right_rows: Vec<Value> = if let Some(rows) = ctes.get(&join.table) {
+            rows.iter().map(|row| qualify(&join.table, row)).collect()
+        } else {
+            ensure_table(db, &join.table)?;
+            db.entries(&join.table)
+                .into_iter()
+                .map(|(_, value)| qualify(&join.table, value))
+                .collect()
+        };
         let mut joined = Vec::new();
         for left in &rows {
             let mut matched = false;
@@ -2936,6 +3004,31 @@ mod tests {
         db.execute("DROP TABLE t").unwrap();
         match db.execute("SHOW TABLES").unwrap() {
             QueryResult::Rows(rows) => assert!(rows.is_empty()),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn common_table_expressions() {
+        let mut db = database();
+        let result = db
+            .execute("WITH adults AS (SELECT id, name FROM users WHERE age >= 18) SELECT name FROM adults ORDER BY name")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(
+                    rows,
+                    vec![json!({ "name": "Ada" }), json!({ "name": "Mateo" })]
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let result = db
+            .execute("WITH a AS (SELECT id FROM users), b AS (SELECT id FROM a) SELECT COUNT(*) AS n FROM b")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => assert_eq!(rows[0], json!({ "n": 3 })),
             other => panic!("unexpected result: {other:?}"),
         }
     }

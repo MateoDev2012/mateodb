@@ -134,6 +134,8 @@ Set operations: `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`.
 
 Subqueries in `WHERE`: `IN (SELECT ...)` and `[NOT] EXISTS (SELECT ...)`.
 
+Common table expressions (`WITH name AS (SELECT ...)`, including chained CTEs).
+
 Column aliases with `AS` (`SELECT name AS username, SUM(amount) AS total`).
 
 DDL and indexes (with `IF [NOT] EXISTS`, `ALTER TABLE ... DROP/RENAME COLUMN`,
