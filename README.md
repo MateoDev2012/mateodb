@@ -132,6 +132,8 @@ VALUES`, `SELECT` with `WHERE`/`AND`/`OR`, `INNER JOIN`, `LEFT JOIN`,
 
 Set operations: `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`.
 
+Subqueries in `WHERE`: `IN (SELECT ...)` and `[NOT] EXISTS (SELECT ...)`.
+
 DDL and indexes: `DROP TABLE`, `ALTER TABLE ... ADD COLUMN`, `TRUNCATE`,
 `CREATE [UNIQUE] INDEX name ON table (column, ...)`, `DROP INDEX` and
 `EXPLAIN <statement>` to see the chosen plan.

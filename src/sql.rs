@@ -204,7 +204,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
 // AST
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Statement {
     CreateTable {
         name: String,
@@ -277,13 +277,13 @@ enum SetOp {
     Except,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Projection {
     All,
     Items(Vec<SelectItem>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum SelectItem {
     Column(String),
     Aggregate {
@@ -301,7 +301,7 @@ enum AggregateFn {
     Max,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Join {
     table: String,
     left: String,
@@ -482,6 +482,8 @@ fn condition_to_json(condition: &Condition) -> Value {
             "pattern": pattern,
             "negated": negated,
         }),
+        Condition::Constant(value) => json!({ "kind": "constant", "value": value }),
+        Condition::InSubquery { .. } | Condition::Exists { .. } => Value::Null,
         Condition::And(left, right) => json!({
             "kind": "and",
             "left": condition_to_json(left),
@@ -518,6 +520,7 @@ fn condition_from_json(value: &Value) -> Option<Condition> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         }),
+        "constant" => Some(Condition::Constant(value.get("value")?.as_bool()?)),
         "and" => Some(Condition::And(
             Box::new(condition_from_json(value.get("left")?)?),
             Box::new(condition_from_json(value.get("right")?)?),
@@ -547,6 +550,16 @@ enum Condition {
         pattern: String,
         negated: bool,
     },
+    InSubquery {
+        column: String,
+        statement: Box<Statement>,
+        negated: bool,
+    },
+    Exists {
+        statement: Box<Statement>,
+        negated: bool,
+    },
+    Constant(bool),
     And(Box<Condition>, Box<Condition>),
     Or(Box<Condition>, Box<Condition>),
 }
@@ -986,6 +999,17 @@ impl Parser {
         }
     }
 
+    fn parse_exists(&mut self, negated: bool) -> Result<Condition, SqlError> {
+        self.expect_symbol('(')?;
+        self.expect_keyword("SELECT")?;
+        let statement = self.parse_query()?;
+        self.expect_symbol(')')?;
+        Ok(Condition::Exists {
+            statement: Box::new(statement),
+            negated,
+        })
+    }
+
     fn parse_having_condition(&mut self) -> Result<Condition, SqlError> {
         let column = self.parse_having_operand()?;
         let op = match self.next_op()?.as_str() {
@@ -1046,10 +1070,27 @@ impl Parser {
     }
 
     fn parse_comparison(&mut self) -> Result<Condition, SqlError> {
+        if self.eat_keyword("EXISTS") {
+            return self.parse_exists(false);
+        }
+        let leading_not = self.eat_keyword("NOT");
+        if leading_not && self.eat_keyword("EXISTS") {
+            return self.parse_exists(true);
+        }
         let column = self.column_ref()?;
-        let negated = self.eat_keyword("NOT");
+        let negated = leading_not || self.eat_keyword("NOT");
         if self.eat_keyword("IN") {
             self.expect_symbol('(')?;
+            if self.is_keyword("SELECT") {
+                self.position += 1;
+                let statement = self.parse_query()?;
+                self.expect_symbol(')')?;
+                return Ok(Condition::InSubquery {
+                    column,
+                    statement: Box::new(statement),
+                    negated,
+                });
+            }
             let mut values = vec![self.literal()?];
             while self.eat_symbol(',') {
                 values.push(self.literal()?);
@@ -1209,6 +1250,49 @@ fn number_value(number: f64) -> Value {
 // ---------------------------------------------------------------------------
 // Execution
 // ---------------------------------------------------------------------------
+
+fn resolve_condition(db: &mut MateoDB, condition: Condition) -> Result<Condition, SqlError> {
+    Ok(match condition {
+        Condition::InSubquery {
+            column,
+            statement,
+            negated,
+        } => {
+            let result = run(db, *statement)?;
+            let values = match result {
+                QueryResult::Rows(rows) => rows
+                    .into_iter()
+                    .filter_map(|row| match row {
+                        Value::Object(map) if map.len() == 1 => {
+                            map.into_iter().next().map(|(_, value)| value)
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                _ => return Err(SqlError::Execution("subquery must return rows".to_string())),
+            };
+            Condition::In {
+                column,
+                values,
+                negated,
+            }
+        }
+        Condition::Exists { statement, negated } => {
+            let result = run(db, *statement)?;
+            let exists = matches!(result, QueryResult::Rows(rows) if !rows.is_empty());
+            Condition::Constant(exists != negated)
+        }
+        Condition::And(left, right) => Condition::And(
+            Box::new(resolve_condition(db, *left)?),
+            Box::new(resolve_condition(db, *right)?),
+        ),
+        Condition::Or(left, right) => Condition::Or(
+            Box::new(resolve_condition(db, *left)?),
+            Box::new(resolve_condition(db, *right)?),
+        ),
+        other => other,
+    })
+}
 
 fn indexes_for_table(db: &MateoDB, table: &str) -> Vec<(String, Vec<String>, bool)> {
     db.entries(INDEX_COLLECTION)
@@ -1691,6 +1775,12 @@ fn select(
 ) -> Result<QueryResult, SqlError> {
     ensure_table(db, table)?;
 
+    let resolved_filter = match filter {
+        Some(condition) => Some(resolve_condition(db, condition.clone())?),
+        None => None,
+    };
+    let filter = resolved_filter.as_ref();
+
     let indexed = has_declared_index(db, table, filter);
     let base_rows: Vec<Value> = match plan(filter, db.in_transaction(), indexed) {
         Plan::Index { column, op, value } if joins.is_empty() => {
@@ -2043,6 +2133,8 @@ fn row_matches(row: &Value, condition: &Condition) -> bool {
             };
             like_matches(text, pattern) != *negated
         }
+        Condition::Constant(value) => *value,
+        Condition::InSubquery { .. } | Condition::Exists { .. } => false,
         Condition::And(left, right) => row_matches(row, left) && row_matches(row, right),
         Condition::Or(left, right) => row_matches(row, left) || row_matches(row, right),
     }
@@ -2558,6 +2650,41 @@ mod tests {
             ),
             vec![json!({ "id": "2" })]
         );
+    }
+
+    #[test]
+    fn subqueries() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE users (id, name)").unwrap();
+        db.execute("CREATE TABLE orders (id, user_id)").unwrap();
+        db.execute("INSERT INTO users (id, name) VALUES ('1', 'Mateo')")
+            .unwrap();
+        db.execute("INSERT INTO users (id, name) VALUES ('2', 'Ada')")
+            .unwrap();
+        db.execute("INSERT INTO orders (id, user_id) VALUES ('10', '1')")
+            .unwrap();
+
+        let rows = |result: QueryResult| match result {
+            QueryResult::Rows(rows) => rows,
+            other => panic!("unexpected result: {other:?}"),
+        };
+
+        let result = db
+            .execute("SELECT name FROM users WHERE id IN (SELECT user_id FROM orders)")
+            .unwrap();
+        assert_eq!(rows(result), vec![json!({ "name": "Mateo" })]);
+
+        let result = db
+            .execute(
+                "SELECT name FROM users WHERE EXISTS (SELECT id FROM orders WHERE user_id = '1')",
+            )
+            .unwrap();
+        assert_eq!(rows(result).len(), 2);
+
+        let result = db
+            .execute("SELECT name FROM users WHERE NOT EXISTS (SELECT id FROM orders WHERE user_id = '1')")
+            .unwrap();
+        assert!(rows(result).is_empty());
     }
 
     #[test]

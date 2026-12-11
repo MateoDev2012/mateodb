@@ -26,6 +26,7 @@ All notable changes to this project are documented in this file.
   insert and update) and `EXPLAIN` to inspect the query plan.
 - The planner now uses an index only when one is declared for the column.
 - Set operations: `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`.
+- Subqueries in `WHERE`: `IN (SELECT ...)` and `[NOT] EXISTS (SELECT ...)`.
 
 ## 0.4.0 - 2026-12-10
 
