@@ -21,6 +21,7 @@ use crate::index::IndexKey;
 use crate::store::MateoDB;
 
 const SCHEMA_COLLECTION: &str = "_schema";
+const INDEX_COLLECTION: &str = "_indexes";
 const META_COLLECTION: &str = "_meta";
 
 /// Error produced while parsing or running SQL.
@@ -235,6 +236,26 @@ enum Statement {
         table: String,
         filter: Option<Condition>,
     },
+    CreateIndex {
+        name: String,
+        table: String,
+        columns: Vec<String>,
+        unique: bool,
+    },
+    DropTable {
+        name: String,
+    },
+    DropIndex {
+        name: String,
+    },
+    AlterTableAddColumn {
+        table: String,
+        column: ColumnDef,
+    },
+    Truncate {
+        table: String,
+    },
+    Explain(Box<Statement>),
     Begin,
     Commit,
     Rollback,
@@ -577,6 +598,15 @@ impl Parser {
             "SELECT" => self.parse_select()?,
             "UPDATE" => self.parse_update()?,
             "DELETE" => self.parse_delete()?,
+            "DROP" => self.parse_drop()?,
+            "ALTER" => self.parse_alter()?,
+            "TRUNCATE" => {
+                self.eat_keyword("TABLE");
+                Statement::Truncate {
+                    table: self.ident()?,
+                }
+            }
+            "EXPLAIN" => Statement::Explain(Box::new(self.parse_statement()?)),
             "BEGIN" | "START" => {
                 self.eat_keyword("TRANSACTION");
                 Statement::Begin
@@ -609,6 +639,13 @@ impl Parser {
     }
 
     fn parse_create(&mut self) -> Result<Statement, SqlError> {
+        if self.eat_keyword("INDEX") {
+            return self.parse_create_index(false);
+        }
+        if self.eat_keyword("UNIQUE") {
+            self.expect_keyword("INDEX")?;
+            return self.parse_create_index(true);
+        }
         self.expect_keyword("TABLE")?;
         let name = self.ident()?;
         self.expect_symbol('(')?;
@@ -618,6 +655,47 @@ impl Parser {
         }
         self.expect_symbol(')')?;
         Ok(Statement::CreateTable { name, columns })
+    }
+
+    fn parse_create_index(&mut self, unique: bool) -> Result<Statement, SqlError> {
+        let name = self.ident()?;
+        self.expect_keyword("ON")?;
+        let table = self.ident()?;
+        self.expect_symbol('(')?;
+        let mut columns = vec![self.ident()?];
+        while self.eat_symbol(',') {
+            columns.push(self.ident()?);
+        }
+        self.expect_symbol(')')?;
+        Ok(Statement::CreateIndex {
+            name,
+            table,
+            columns,
+            unique,
+        })
+    }
+
+    fn parse_drop(&mut self) -> Result<Statement, SqlError> {
+        if self.eat_keyword("TABLE") {
+            return Ok(Statement::DropTable {
+                name: self.ident()?,
+            });
+        }
+        if self.eat_keyword("INDEX") {
+            return Ok(Statement::DropIndex {
+                name: self.ident()?,
+            });
+        }
+        Err(self.error("expected TABLE or INDEX after DROP"))
+    }
+
+    fn parse_alter(&mut self) -> Result<Statement, SqlError> {
+        self.expect_keyword("TABLE")?;
+        let table = self.ident()?;
+        self.expect_keyword("ADD")?;
+        self.eat_keyword("COLUMN");
+        let column = self.parse_column_def()?;
+        Ok(Statement::AlterTableAddColumn { table, column })
     }
 
     fn parse_column_def(&mut self) -> Result<ColumnDef, SqlError> {
@@ -1092,6 +1170,190 @@ fn number_value(number: f64) -> Value {
 // Execution
 // ---------------------------------------------------------------------------
 
+fn indexes_for_table(db: &MateoDB, table: &str) -> Vec<(String, Vec<String>, bool)> {
+    db.entries(INDEX_COLLECTION)
+        .into_iter()
+        .filter_map(|(name, value)| {
+            if value.get("table").and_then(Value::as_str) != Some(table) {
+                return None;
+            }
+            let columns = value
+                .get("columns")?
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            Some((
+                name.to_string(),
+                columns,
+                value
+                    .get("unique")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ))
+        })
+        .collect()
+}
+
+fn has_declared_index(db: &MateoDB, table: &str, filter: Option<&Condition>) -> bool {
+    let Some(Condition::Compare { column, op, value }) = filter else {
+        return false;
+    };
+    let indexable = matches!(
+        op,
+        Comparison::Eq | Comparison::Lt | Comparison::LtEq | Comparison::Gt | Comparison::GtEq
+    );
+    indexable
+        && IndexKey::from_value(value).is_some()
+        && indexes_for_table(db, table)
+            .iter()
+            .any(|(_, columns, _)| columns.first().map(String::as_str) == Some(column.as_str()))
+}
+
+fn create_index(
+    db: &mut MateoDB,
+    name: &str,
+    table: &str,
+    columns: Vec<String>,
+    unique: bool,
+) -> Result<QueryResult, SqlError> {
+    ensure_table(db, table)?;
+    if db.get(INDEX_COLLECTION, name).is_some() {
+        return Err(SqlError::Execution(format!("index {name} already exists")));
+    }
+    if unique {
+        let mut index = crate::index::SecondaryIndex::new();
+        let column_refs: Vec<&str> = columns.iter().map(String::as_str).collect();
+        for (key, row) in db.entries(table) {
+            index.insert(key.to_string(), row, &column_refs);
+        }
+        if index.has_duplicates() {
+            return Err(SqlError::Execution(format!(
+                "cannot create unique index {name}: duplicate values"
+            )));
+        }
+    }
+    db.set(
+        INDEX_COLLECTION,
+        name,
+        json!({ "table": table, "columns": columns, "unique": unique }),
+    )?;
+    Ok(QueryResult::Ok)
+}
+
+fn drop_index(db: &mut MateoDB, name: &str) -> Result<QueryResult, SqlError> {
+    if !db.delete(INDEX_COLLECTION, name)? {
+        return Err(SqlError::Execution(format!("index {name} does not exist")));
+    }
+    Ok(QueryResult::Ok)
+}
+
+fn drop_table(db: &mut MateoDB, name: &str) -> Result<QueryResult, SqlError> {
+    ensure_table(db, name)?;
+    for key in db.keys(name) {
+        db.delete(name, &key)?;
+    }
+    db.delete(SCHEMA_COLLECTION, name)?;
+    let indexes: Vec<String> = indexes_for_table(db, name)
+        .into_iter()
+        .map(|(index, _, _)| index)
+        .collect();
+    for index in indexes {
+        db.delete(INDEX_COLLECTION, &index)?;
+    }
+    Ok(QueryResult::Ok)
+}
+
+fn add_column(db: &mut MateoDB, table: &str, column: ColumnDef) -> Result<QueryResult, SqlError> {
+    let mut schema = load_schema(db, table)?;
+    if schema
+        .columns
+        .iter()
+        .any(|existing| existing.name == column.name)
+    {
+        return Err(SqlError::Execution(format!(
+            "column {} already exists",
+            column.name
+        )));
+    }
+    schema.columns.push(column);
+    db.set(SCHEMA_COLLECTION, table, schema.to_json())?;
+    Ok(QueryResult::Ok)
+}
+
+fn truncate(db: &mut MateoDB, table: &str) -> Result<QueryResult, SqlError> {
+    ensure_table(db, table)?;
+    let keys = db.keys(table);
+    let count = keys.len();
+    for key in keys {
+        db.delete(table, &key)?;
+    }
+    Ok(QueryResult::Affected(count))
+}
+
+fn validate_unique_indexes(
+    db: &MateoDB,
+    table: &str,
+    row: &Value,
+    ignore_key: Option<&str>,
+) -> Result<(), SqlError> {
+    for (name, columns, unique) in indexes_for_table(db, table) {
+        if !unique {
+            continue;
+        }
+        if columns
+            .iter()
+            .any(|column| row.get(column).is_none_or(Value::is_null))
+        {
+            continue;
+        }
+        let duplicated = db.entries(table).into_iter().any(|(key, existing)| {
+            ignore_key != Some(key)
+                && columns
+                    .iter()
+                    .all(|column| existing.get(column) == row.get(column))
+        });
+        if duplicated {
+            return Err(SqlError::Execution(format!(
+                "UNIQUE index {name} violated on {table}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn explain(db: &MateoDB, statement: &Statement) -> Result<QueryResult, SqlError> {
+    let plan = match statement {
+        Statement::Select {
+            table,
+            filter,
+            joins,
+            ..
+        } => {
+            if joins.is_empty() {
+                match plan(
+                    filter.as_ref(),
+                    db.in_transaction(),
+                    has_declared_index(db, table, filter.as_ref()),
+                ) {
+                    Plan::Index { column, op, .. } => json!({
+                        "plan": "IndexScan",
+                        "table": table,
+                        "column": column,
+                        "operator": op.as_str(),
+                    }),
+                    Plan::Scan => json!({ "plan": "SeqScan", "table": table }),
+                }
+            } else {
+                json!({ "plan": "JoinScan", "table": table })
+            }
+        }
+        _ => json!({ "plan": "NonQueryStatement" }),
+    };
+    Ok(QueryResult::Rows(vec![plan]))
+}
+
 fn run(db: &mut MateoDB, statement: Statement) -> Result<QueryResult, SqlError> {
     match statement {
         Statement::CreateTable { name, columns } => create_table(db, &name, &columns),
@@ -1130,6 +1392,17 @@ fn run(db: &mut MateoDB, statement: Statement) -> Result<QueryResult, SqlError> 
             filter,
         } => update(db, &table, assignments, filter.as_ref()),
         Statement::Delete { table, filter } => delete(db, &table, filter.as_ref()),
+        Statement::CreateIndex {
+            name,
+            table,
+            columns,
+            unique,
+        } => create_index(db, &name, &table, columns, unique),
+        Statement::DropTable { name } => drop_table(db, &name),
+        Statement::DropIndex { name } => drop_index(db, &name),
+        Statement::AlterTableAddColumn { table, column } => add_column(db, &table, column),
+        Statement::Truncate { table } => truncate(db, &table),
+        Statement::Explain(statement) => explain(db, &statement),
         Statement::Begin => {
             db.begin()?;
             Ok(QueryResult::Ok)
@@ -1263,6 +1536,7 @@ fn insert(
     }
     let row = Value::Object(row);
     validate_row(db, table, &schema, &row, None)?;
+    validate_unique_indexes(db, table, &row, None)?;
     let key = match row.get("id") {
         Some(Value::String(id)) => id.clone(),
         Some(Value::Number(id)) => id.to_string(),
@@ -1296,8 +1570,8 @@ enum Plan {
     Scan,
 }
 
-fn plan(filter: Option<&Condition>, in_transaction: bool) -> Plan {
-    if in_transaction {
+fn plan(filter: Option<&Condition>, in_transaction: bool, indexed: bool) -> Plan {
+    if in_transaction || !indexed {
         return Plan::Scan;
     }
     if let Some(Condition::Compare { column, op, value }) = filter {
@@ -1332,7 +1606,8 @@ fn select(
 ) -> Result<QueryResult, SqlError> {
     ensure_table(db, table)?;
 
-    let base_rows: Vec<Value> = match plan(filter, db.in_transaction()) {
+    let indexed = has_declared_index(db, table, filter);
+    let base_rows: Vec<Value> = match plan(filter, db.in_transaction(), indexed) {
         Plan::Index { column, op, value } if joins.is_empty() => {
             let keys: Vec<String> = {
                 let index = db.ensure_index(table, &column);
@@ -1620,6 +1895,7 @@ fn update(
             }
         }
         validate_row(db, table, &schema, &row, Some(key))?;
+        validate_unique_indexes(db, table, &row, Some(key))?;
         db.set(table, key, row)?;
     }
     Ok(QueryResult::Affected(keys.len()))
@@ -1742,6 +2018,7 @@ mod tests {
             .unwrap();
         db.execute("INSERT INTO users (id, name, age) VALUES ('3', 'Linus', 17)")
             .unwrap();
+        db.execute("CREATE INDEX idx_age ON users (age)").unwrap();
         db
     }
 
@@ -1820,7 +2097,7 @@ mod tests {
             value: json!("1"),
         };
         assert_eq!(
-            plan(Some(&condition), false),
+            plan(Some(&condition), false, true),
             Plan::Index {
                 column: "id".into(),
                 op: Comparison::Eq,
@@ -1836,7 +2113,8 @@ mod tests {
             op: Comparison::Eq,
             value: json!("1"),
         };
-        assert_eq!(plan(Some(&condition), true), Plan::Scan);
+        assert_eq!(plan(Some(&condition), true, true), Plan::Scan);
+        assert_eq!(plan(Some(&condition), false, false), Plan::Scan);
         let compound = Condition::And(
             Box::new(condition),
             Box::new(Condition::Compare {
@@ -1845,7 +2123,7 @@ mod tests {
                 value: json!(1),
             }),
         );
-        assert_eq!(plan(Some(&compound), false), Plan::Scan);
+        assert_eq!(plan(Some(&compound), false, true), Plan::Scan);
     }
 
     #[test]
@@ -2103,6 +2381,52 @@ mod tests {
         let result = db.execute("SELECT DISTINCT name FROM users").unwrap();
         match result {
             QueryResult::Rows(rows) => assert_eq!(rows.len(), 3),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ddl_statements() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE t (id TEXT PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        db.execute("INSERT INTO t (id, v) VALUES ('1', 1)").unwrap();
+        db.execute("ALTER TABLE t ADD COLUMN extra TEXT").unwrap();
+        db.execute("UPDATE t SET extra = 'x' WHERE id = '1'")
+            .unwrap();
+        assert_eq!(db.get("t", "1").unwrap().get("extra"), Some(&json!("x")));
+        db.execute("TRUNCATE TABLE t").unwrap();
+        assert_eq!(db.len("t"), 0);
+        db.execute("DROP TABLE t").unwrap();
+        assert!(db.get(SCHEMA_COLLECTION, "t").is_none());
+    }
+
+    #[test]
+    fn unique_indexes_are_enforced() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE t (id TEXT PRIMARY KEY, email TEXT)")
+            .unwrap();
+        db.execute("CREATE UNIQUE INDEX idx_email ON t (email)")
+            .unwrap();
+        db.execute("INSERT INTO t (id, email) VALUES ('1', 'a@b.c')")
+            .unwrap();
+        assert!(matches!(
+            db.execute("INSERT INTO t (id, email) VALUES ('2', 'a@b.c')"),
+            Err(SqlError::Execution(_))
+        ));
+        db.execute("DROP INDEX idx_email").unwrap();
+        db.execute("INSERT INTO t (id, email) VALUES ('2', 'a@b.c')")
+            .unwrap();
+    }
+
+    #[test]
+    fn explain_reports_the_plan() {
+        let mut db = database();
+        let result = db
+            .execute("EXPLAIN SELECT * FROM users WHERE age = 20")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => assert_eq!(rows[0]["plan"], json!("IndexScan")),
             other => panic!("unexpected result: {other:?}"),
         }
     }
