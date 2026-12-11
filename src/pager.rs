@@ -4,6 +4,7 @@
 //! an 8-byte next-page pointer (u64::MAX means none), a 4-byte used length and
 //! then the payload bytes.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::buffer::{BufferPool, PageId, PAGE_SIZE};
@@ -64,8 +65,15 @@ impl PageStore {
     /// Returns an error when a page cannot be read or the chain is corrupted.
     pub fn read_blob(&mut self, head: PageId) -> Result<Vec<u8>> {
         let mut out = Vec::new();
+        let mut visited = HashSet::new();
         let mut current = head;
         while current != NONE_PAGE {
+            if !visited.insert(current) {
+                return Err(MateoDBError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("page chain loops back to page {}", current.0),
+                )));
+            }
             let next = {
                 let data = self.pool.fetch_page(current)?;
                 let next = PageId(u64::from_le_bytes(
@@ -94,8 +102,15 @@ impl PageStore {
     ///
     /// Returns an error when a page cannot be read.
     pub fn free_blob(&mut self, head: PageId) -> Result<()> {
+        let mut visited = HashSet::new();
         let mut current = head;
         while current != NONE_PAGE {
+            if !visited.insert(current) {
+                return Err(MateoDBError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("page chain loops back to page {}", current.0),
+                )));
+            }
             let next = {
                 let data = self.pool.fetch_page(current)?;
                 PageId(u64::from_le_bytes(
@@ -165,6 +180,22 @@ mod tests {
         let mut store = PageStore::open(&path, 4).unwrap();
         let head = store.write_blob(&[]).unwrap();
         assert_eq!(store.read_blob(head).unwrap(), Vec::<u8>::new());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cyclic_chain_is_reported() {
+        let path = temp_file("cycle");
+        let mut store = PageStore::open(&path, 4).unwrap();
+        let page = store.pool.new_page().unwrap();
+        {
+            let data = store.pool.fetch_page_mut(page).unwrap();
+            data[0..8].copy_from_slice(&page.0.to_le_bytes());
+            data[8..12].copy_from_slice(&4u32.to_le_bytes());
+            data[12..16].copy_from_slice(b"loop");
+        }
+        store.pool.unpin_page(page, true);
+        assert!(matches!(store.read_blob(page), Err(MateoDBError::Io(_))));
         let _ = fs::remove_file(&path);
     }
 

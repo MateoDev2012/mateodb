@@ -24,6 +24,11 @@ All notable changes to this project are documented in this file.
   into a delta appended to the active snapshot instead of rewriting the whole
   snapshot. Deltas are replayed on open and collapsed by a full compaction
   every 16 checkpoints.
+- Crash-recovery hardening: page chains detect loops and invalid lengths,
+  stale checkpoint temporary files are removed on open, and manifest sequence
+  numbers saturate instead of overflowing.
+- Deterministic corruption fuzzing and crash-recovery tests (torn checkpoint,
+  double-applied records, missing snapshot files).
 
 - Savepoints: `MateoDB::savepoint`, `rollback_to_savepoint` and
   `release_savepoint`, plus SQL `BEGIN`, `COMMIT`, `ROLLBACK`,

@@ -209,6 +209,7 @@ impl MateoDB {
     ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         fs::create_dir_all(&path)?;
+        remove_stale_temporaries(&path);
 
         let (collections, indexes, delta_records) = match read_manifest(&path)? {
             Some(manifest) => {
@@ -748,7 +749,9 @@ impl MateoDB {
         };
 
         let previous = read_manifest(&path)?;
-        let seq = previous.as_ref().map_or(1, |manifest| manifest.seq + 1);
+        let seq = previous
+            .as_ref()
+            .map_or(1, |manifest| manifest.seq.saturating_add(1));
         let file_name = format!("snapshot-{seq}.pages");
         let tmp_path = path.join(format!("{file_name}.tmp"));
 
@@ -1106,7 +1109,7 @@ fn next_segment_path(current: &Path) -> PathBuf {
         .and_then(|name| name.strip_suffix(WAL_SUFFIX))
         .and_then(|number| number.parse::<u64>().ok())
         .unwrap_or(1);
-    let next = number + 1;
+    let next = number.saturating_add(1);
     current.with_file_name(format!("{WAL_PREFIX}{next:06}{WAL_SUFFIX}"))
 }
 
@@ -1155,6 +1158,25 @@ fn read_manifest(path: &Path) -> Result<Option<SnapshotManifest>> {
         file: file.to_string(),
         seq,
     }))
+}
+
+/// Removes temporary files left behind by an interrupted checkpoint.
+///
+/// The manifest never references them: it is only renamed into place once
+/// its target file is complete.
+fn remove_stale_temporaries(path: &Path) {
+    let Ok(entries) = fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let stale = name == format!("{SNAPSHOT_MANIFEST}.tmp")
+            || (name.starts_with("snapshot-") && name.ends_with(".pages.tmp"));
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn write_manifest(path: &Path, manifest: &SnapshotManifest) -> Result<()> {
@@ -1739,6 +1761,137 @@ mod tests {
         assert!(db.get("c", "k1").is_some());
         assert!(db.get("c", "k2").is_some());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_temporary_files_are_removed_on_open() {
+        let dir = temp_dir("stale-tmp");
+        fs::create_dir_all(&dir).unwrap();
+        let meta_tmp = dir.join(format!("{SNAPSHOT_MANIFEST}.tmp"));
+        let pages_tmp = dir.join("snapshot-9.pages.tmp");
+        fs::write(&meta_tmp, b"half written").unwrap();
+        fs::write(&pages_tmp, b"half written").unwrap();
+        let db = MateoDB::open(&dir).unwrap();
+        drop(db);
+        assert!(!meta_tmp.exists());
+        assert!(!pages_tmp.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_snapshot_file_is_reported() {
+        let dir = temp_dir("missing-snapshot");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(SNAPSHOT_MANIFEST),
+            serde_json::to_vec(&json!({
+                "file": "snapshot-1.pages",
+                "head": 0,
+                "seq": 1,
+                "format": SNAPSHOT_FORMAT_VERSION,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(MateoDB::open(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replaying_a_checkpointed_record_twice_is_idempotent() {
+        let dir = temp_dir("idempotent");
+        let options = StorageOptions {
+            checkpoint_bytes: 200,
+            ..StorageOptions::default()
+        };
+        let value = json!("z".repeat(300));
+        {
+            let mut db = MateoDB::open_with_options(&dir, options).unwrap();
+            db.set("c", "k1", value.clone()).unwrap();
+            db.set("c", "k2", value.clone()).unwrap();
+            assert_eq!(read_manifest(&dir).unwrap().unwrap().deltas.len(), 1);
+            // Simulate a crash after the manifest update and before the WAL
+            // truncation: the same record is still in the log.
+            let mut line = serde_json::to_vec(&json!({
+                "op": "set",
+                "collection": "c",
+                "key": "k2",
+                "value": value,
+            }))
+            .unwrap();
+            line.push(b'\n');
+            fs::write(dir.join(WAL_FILE), line).unwrap();
+        }
+        let db = MateoDB::open(&dir).unwrap();
+        assert_eq!(db.get("c", "k2"), Some(&value));
+        assert_eq!(db.len("c"), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_files_never_panic() {
+        let source = temp_dir("fuzz-source");
+        {
+            let mut db = MateoDB::open(&source).unwrap();
+            db.set("users", "1", json!({ "name": "Mateo", "age": 20 }))
+                .unwrap();
+            db.set("users", "2", json!({ "name": "Ada", "age": 36 }))
+                .unwrap();
+            db.compact().unwrap();
+            db.set("users", "3", json!({ "name": "Linus", "age": 54 }))
+                .unwrap();
+            db.set(
+                INDEX_COLLECTION,
+                "users_age",
+                json!({ "table": "users", "columns": ["age"], "unique": false }),
+            )
+            .unwrap();
+            db.ensure_index("users", "age");
+        }
+        let originals: Vec<(PathBuf, Vec<u8>)> = fs::read_dir(&source)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .map(|path| {
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        assert!(originals.len() >= 3);
+        let target = temp_dir("fuzz-target");
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        for trial in 0..120 {
+            fs::create_dir_all(&target).unwrap();
+            for (path, _) in &originals {
+                fs::copy(path, target.join(path.file_name().unwrap())).unwrap();
+            }
+            for _ in 0..=trial % 3 {
+                let (path, original) = &originals[(next() as usize) % originals.len()];
+                if original.is_empty() {
+                    continue;
+                }
+                let mut bytes = original.clone();
+                for _ in 0..=next() % 4 {
+                    let position = (next() as usize) % bytes.len();
+                    bytes[position] ^= 1 << (next() % 8);
+                }
+                fs::write(target.join(path.file_name().unwrap()), bytes).unwrap();
+            }
+            // Opening corrupted files must return Ok or Err, never panic.
+            if let Ok(db) = MateoDB::open(&target) {
+                let _ = db.storage_stats();
+                let _ = db.collections();
+            }
+            fs::remove_dir_all(&target).unwrap();
+        }
+        let _ = fs::remove_dir_all(&source);
     }
 
     #[test]

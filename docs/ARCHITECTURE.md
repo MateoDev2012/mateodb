@@ -162,6 +162,10 @@ is the copy-on-write rotation of the durable state.
 
 On open, the manifest is authoritative: it provides the snapshot file name and
 the head page. A legacy `snapshot.json` is still read when no manifest exists.
+Leftover `snapshot.meta.tmp` / `snapshot-*.pages.tmp` files from an interrupted
+checkpoint are deleted: the manifest never references them. Page chains are
+validated while reading (length bounds and loop detection), so a corrupted
+snapshot fails with `MateoDBError::Io` instead of hanging or panicking.
 
 #### Incremental checkpoints
 
