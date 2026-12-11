@@ -221,8 +221,10 @@ enum Statement {
         joins: Vec<Join>,
         group_by: Option<String>,
         having: Option<Condition>,
+        distinct: bool,
         order_by: Option<(String, bool)>,
         limit: Option<usize>,
+        offset: Option<usize>,
     },
     Update {
         table: String,
@@ -690,6 +692,7 @@ impl Parser {
     }
 
     fn parse_select(&mut self) -> Result<Statement, SqlError> {
+        let distinct = self.eat_keyword("DISTINCT");
         let projection = if self.eat_symbol('*') {
             Projection::All
         } else {
@@ -761,10 +764,12 @@ impl Parser {
             None
         };
         let limit = if self.eat_keyword("LIMIT") {
-            match self.next() {
-                Some(Token::Number(number)) if number >= 0.0 => Some(number as usize),
-                _ => return Err(self.error("expected a number after LIMIT")),
-            }
+            Some(self.unsigned_number()?)
+        } else {
+            None
+        };
+        let offset = if self.eat_keyword("OFFSET") {
+            Some(self.unsigned_number()?)
         } else {
             None
         };
@@ -775,8 +780,10 @@ impl Parser {
             joins,
             group_by,
             having,
+            distinct,
             order_by,
             limit,
+            offset,
         })
     }
 
@@ -852,6 +859,13 @@ impl Parser {
             return Ok(format!("{first}.{second}"));
         }
         Ok(first)
+    }
+
+    fn unsigned_number(&mut self) -> Result<usize, SqlError> {
+        match self.next() {
+            Some(Token::Number(number)) if number >= 0.0 => Ok(number as usize),
+            _ => Err(self.error("expected a non-negative number")),
+        }
     }
 
     fn parse_having_condition(&mut self) -> Result<Condition, SqlError> {
@@ -940,8 +954,28 @@ impl Parser {
                 negated,
             });
         }
+        if self.eat_keyword("BETWEEN") {
+            let low = self.literal()?;
+            self.expect_keyword("AND")?;
+            let high = self.literal()?;
+            let lower = Condition::Compare {
+                column: column.clone(),
+                op: Comparison::GtEq,
+                value: low,
+            };
+            let upper = Condition::Compare {
+                column,
+                op: Comparison::LtEq,
+                value: high,
+            };
+            return Ok(if negated {
+                Condition::Or(Box::new(lower), Box::new(upper))
+            } else {
+                Condition::And(Box::new(lower), Box::new(upper))
+            });
+        }
         if negated {
-            return Err(self.error("expected IN or LIKE after NOT"));
+            return Err(self.error("expected IN, LIKE or BETWEEN after NOT"));
         }
         let op = match self.next_op()?.as_str() {
             "=" => Comparison::Eq,
@@ -1073,8 +1107,10 @@ fn run(db: &mut MateoDB, statement: Statement) -> Result<QueryResult, SqlError> 
             joins,
             group_by,
             having,
+            distinct,
             order_by,
             limit,
+            offset,
         } => select(
             db,
             &table,
@@ -1083,8 +1119,10 @@ fn run(db: &mut MateoDB, statement: Statement) -> Result<QueryResult, SqlError> 
             &joins,
             group_by.as_deref(),
             having.as_ref(),
+            distinct,
             order_by,
             limit,
+            offset,
         ),
         Statement::Update {
             table,
@@ -1287,8 +1325,10 @@ fn select(
     joins: &[Join],
     group_by: Option<&str>,
     having: Option<&Condition>,
+    distinct: bool,
     order_by: Option<(String, bool)>,
     limit: Option<usize>,
+    offset: Option<usize>,
 ) -> Result<QueryResult, SqlError> {
     ensure_table(db, table)?;
 
@@ -1396,15 +1436,22 @@ fn select(
             }
         });
     }
+    if let Some(offset) = offset {
+        rows.drain(..offset.min(rows.len()));
+    }
     if let Some(limit) = limit {
         rows.truncate(limit);
     }
 
-    let rows = if aggregated {
+    let mut rows: Vec<Value> = if aggregated {
         rows
     } else {
         rows.iter().map(|row| project(row, projection)).collect()
     };
+    if distinct {
+        let mut seen = std::collections::HashSet::new();
+        rows.retain(|row| seen.insert(row.to_string()));
+    }
     Ok(QueryResult::Rows(rows))
 }
 
@@ -2030,6 +2077,32 @@ mod tests {
             .unwrap();
         match result {
             QueryResult::Rows(rows) => assert_eq!(rows, vec![json!({ "id": "3" })]),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn between_distinct_and_offset() {
+        let mut db = database();
+        let result = db
+            .execute("SELECT id FROM users WHERE age BETWEEN 18 AND 30 ORDER BY id")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => assert_eq!(rows, vec![json!({ "id": "1" })]),
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let result = db
+            .execute("SELECT id FROM users WHERE id IN ('2', '3') ORDER BY id OFFSET 1")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => assert_eq!(rows, vec![json!({ "id": "3" })]),
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let result = db.execute("SELECT DISTINCT name FROM users").unwrap();
+        match result {
+            QueryResult::Rows(rows) => assert_eq!(rows.len(), 3),
             other => panic!("unexpected result: {other:?}"),
         }
     }
