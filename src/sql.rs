@@ -254,12 +254,14 @@ enum Statement {
     },
     Update {
         table: String,
-        assignments: Vec<(String, Value)>,
+        assignments: Vec<(String, AssignmentValue)>,
+        from: Option<String>,
         filter: Option<Condition>,
         returning: Option<Projection>,
     },
     Delete {
         table: String,
+        using: Option<String>,
         filter: Option<Condition>,
         returning: Option<Projection>,
     },
@@ -330,6 +332,12 @@ enum Statement {
     Savepoint(String),
     ReleaseSavepoint(String),
     RollbackToSavepoint(String),
+}
+
+#[derive(Debug, Clone)]
+enum AssignmentValue {
+    Literal(Value),
+    Column(String),
 }
 
 #[derive(Debug, Clone)]
@@ -637,6 +645,12 @@ fn condition_to_json(condition: &Condition) -> Value {
             "pattern": pattern,
             "negated": negated,
         }),
+        Condition::ColumnCompare { left, op, right } => json!({
+            "kind": "column_compare",
+            "left": left,
+            "op": op.as_str(),
+            "right": right,
+        }),
         Condition::Constant(value) => json!({ "kind": "constant", "value": value }),
         Condition::InSubquery { .. } | Condition::Exists { .. } => Value::Null,
         Condition::And(left, right) => json!({
@@ -675,6 +689,11 @@ fn condition_from_json(value: &Value) -> Option<Condition> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         }),
+        "column_compare" => Some(Condition::ColumnCompare {
+            left: value.get("left")?.as_str()?.to_string(),
+            op: Comparison::from_str(value.get("op")?.as_str()?)?,
+            right: value.get("right")?.as_str()?.to_string(),
+        }),
         "constant" => Some(Condition::Constant(value.get("value")?.as_bool()?)),
         "and" => Some(Condition::And(
             Box::new(condition_from_json(value.get("left")?)?),
@@ -694,6 +713,11 @@ enum Condition {
         column: String,
         op: Comparison,
         value: Value,
+    },
+    ColumnCompare {
+        left: String,
+        op: Comparison,
+        right: String,
     },
     In {
         column: String,
@@ -1281,12 +1305,17 @@ impl Parser {
             if op != "=" {
                 return Err(self.error("expected = in SET"));
             }
-            let value = self.literal()?;
+            let value = self.parse_assignment_value()?;
             assignments.push((column, value));
             if !self.eat_symbol(',') {
                 break;
             }
         }
+        let from = if self.eat_keyword("FROM") {
+            Some(self.ident()?)
+        } else {
+            None
+        };
         let filter = if self.eat_keyword("WHERE") {
             Some(self.parse_condition()?)
         } else {
@@ -1296,14 +1325,37 @@ impl Parser {
         Ok(Statement::Update {
             table,
             assignments,
+            from,
             filter,
             returning,
         })
     }
 
+    fn parse_assignment_value(&mut self) -> Result<AssignmentValue, SqlError> {
+        match self.peek() {
+            Some(Token::Str(_)) | Some(Token::Number(_)) => {
+                Ok(AssignmentValue::Literal(self.literal()?))
+            }
+            Some(Token::Word(word))
+                if matches!(
+                    word.to_ascii_uppercase().as_str(),
+                    "TRUE" | "FALSE" | "NULL"
+                ) =>
+            {
+                Ok(AssignmentValue::Literal(self.literal()?))
+            }
+            _ => Ok(AssignmentValue::Column(self.column_ref()?)),
+        }
+    }
+
     fn parse_delete(&mut self) -> Result<Statement, SqlError> {
         self.expect_keyword("FROM")?;
         let table = self.ident()?;
+        let using = if self.eat_keyword("USING") {
+            Some(self.ident()?)
+        } else {
+            None
+        };
         let filter = if self.eat_keyword("WHERE") {
             Some(self.parse_condition()?)
         } else {
@@ -1312,6 +1364,7 @@ impl Parser {
         let returning = self.parse_returning()?;
         Ok(Statement::Delete {
             table,
+            using,
             filter,
             returning,
         })
@@ -1657,8 +1710,30 @@ impl Parser {
             ">=" => Comparison::GtEq,
             other => return Err(self.error(format!("unsupported operator {other}"))),
         };
-        let value = self.literal()?;
-        Ok(Condition::Compare { column, op, value })
+        match self.peek() {
+            Some(Token::Str(_)) | Some(Token::Number(_)) => Ok(Condition::Compare {
+                column,
+                op,
+                value: self.literal()?,
+            }),
+            Some(Token::Word(word))
+                if matches!(
+                    word.to_ascii_uppercase().as_str(),
+                    "TRUE" | "FALSE" | "NULL"
+                ) =>
+            {
+                Ok(Condition::Compare {
+                    column,
+                    op,
+                    value: self.literal()?,
+                })
+            }
+            _ => Ok(Condition::ColumnCompare {
+                left: column,
+                op,
+                right: self.column_ref()?,
+            }),
+        }
     }
 
     fn literal(&mut self) -> Result<Value, SqlError> {
@@ -2253,14 +2328,23 @@ fn run_with(
         Statement::Update {
             table,
             assignments,
+            from,
             filter,
             returning,
-        } => update(db, &table, assignments, filter.as_ref(), returning),
+        } => update(
+            db,
+            &table,
+            assignments,
+            from.as_deref(),
+            filter.as_ref(),
+            returning,
+        ),
         Statement::Delete {
             table,
+            using,
             filter,
             returning,
-        } => delete(db, &table, filter.as_ref(), returning),
+        } => delete(db, &table, using.as_deref(), filter.as_ref(), returning),
         Statement::CreateIndex {
             name,
             table,
@@ -3226,7 +3310,8 @@ fn aggregate_value(
 fn update(
     db: &mut MateoDB,
     table: &str,
-    assignments: Vec<(String, Value)>,
+    assignments: Vec<(String, AssignmentValue)>,
+    from: Option<&str>,
     filter: Option<&Condition>,
     returning: Option<Projection>,
 ) -> Result<QueryResult, SqlError> {
@@ -3235,36 +3320,76 @@ fn update(
     let keys: Vec<String> = db
         .entries(table)
         .into_iter()
-        .filter(|(_, row)| filter.is_none_or(|condition| row_matches(row, condition)))
+        .filter(|(_, row)| {
+            from.is_some() || filter.is_none_or(|condition| row_matches(row, condition))
+        })
         .map(|(key, _)| key.to_string())
         .collect();
+    let source_rows: Vec<Value> = match from {
+        Some(source_table) => {
+            ensure_table(db, source_table)?;
+            db.entries(source_table)
+                .into_iter()
+                .map(|(_, value)| value.clone())
+                .collect()
+        }
+        None => vec![Value::Null],
+    };
+
     let mut returned = Vec::new();
+    let mut affected = 0;
     for key in &keys {
-        let Some(mut row) = db.get(table, key).cloned() else {
+        let Some(target_row) = db.get(table, key).cloned() else {
             continue;
         };
-        for (column, value) in &assignments {
-            if let Some(object) = row.as_object_mut() {
-                object.insert(column.clone(), value.clone());
+        let mut updated_row = target_row.clone();
+        let mut matched = false;
+        for source in &source_rows {
+            let merged = match from {
+                Some(source_table) => {
+                    merge_rows(&qualify(table, &target_row), &qualify(source_table, source))
+                }
+                None => target_row.clone(),
+            };
+            if !filter.is_none_or(|condition| row_matches(&merged, condition)) {
+                continue;
             }
+            matched = true;
+            for (column, value) in &assignments {
+                let resolved = match value {
+                    AssignmentValue::Literal(value) => value.clone(),
+                    AssignmentValue::Column(column) => {
+                        merged.get(column).cloned().unwrap_or(Value::Null)
+                    }
+                };
+                if let Some(object) = updated_row.as_object_mut() {
+                    object.insert(column.clone(), resolved);
+                }
+            }
+            break;
         }
-        validate_row(db, table, &schema, &row, Some(key))?;
-        validate_unique_indexes(db, table, &row, Some(key))?;
+        if !matched {
+            continue;
+        }
+        validate_row(db, table, &schema, &updated_row, Some(key))?;
+        validate_unique_indexes(db, table, &updated_row, Some(key))?;
         if let Some(projection) = &returning {
-            returned.push(project(&row, projection));
+            returned.push(project(&updated_row, projection));
         }
-        db.set(table, key, row)?;
+        db.set(table, key, updated_row)?;
+        affected += 1;
     }
     if returning.is_some() {
         Ok(QueryResult::Rows(returned))
     } else {
-        Ok(QueryResult::Affected(keys.len()))
+        Ok(QueryResult::Affected(affected))
     }
 }
 
 fn delete(
     db: &mut MateoDB,
     table: &str,
+    using: Option<&str>,
     filter: Option<&Condition>,
     returning: Option<Projection>,
 ) -> Result<QueryResult, SqlError> {
@@ -3272,22 +3397,50 @@ fn delete(
     let keys: Vec<String> = db
         .entries(table)
         .into_iter()
-        .filter(|(_, row)| filter.is_none_or(|condition| row_matches(row, condition)))
+        .filter(|(_, row)| {
+            using.is_some() || filter.is_none_or(|condition| row_matches(row, condition))
+        })
         .map(|(key, _)| key.to_string())
         .collect();
+    let source_rows: Vec<Value> = match using {
+        Some(source_table) => {
+            ensure_table(db, source_table)?;
+            db.entries(source_table)
+                .into_iter()
+                .map(|(_, value)| value.clone())
+                .collect()
+        }
+        None => vec![Value::Null],
+    };
+
     let mut returned = Vec::new();
+    let mut affected = 0;
     for key in &keys {
+        let Some(target_row) = db.get(table, key).cloned() else {
+            continue;
+        };
+        let matched = source_rows.iter().any(|source| {
+            let merged = match using {
+                Some(source_table) => {
+                    merge_rows(&qualify(table, &target_row), &qualify(source_table, source))
+                }
+                None => target_row.clone(),
+            };
+            filter.is_none_or(|condition| row_matches(&merged, condition))
+        });
+        if !matched {
+            continue;
+        }
         if let Some(projection) = &returning {
-            if let Some(row) = db.get(table, key).cloned() {
-                returned.push(project(&row, projection));
-            }
+            returned.push(project(&target_row, projection));
         }
         db.delete(table, key)?;
+        affected += 1;
     }
     if returning.is_some() {
         Ok(QueryResult::Rows(returned))
     } else {
-        Ok(QueryResult::Affected(keys.len()))
+        Ok(QueryResult::Affected(affected))
     }
 }
 
@@ -3329,6 +3482,20 @@ fn row_matches(row: &Value, condition: &Condition) -> bool {
                 return false;
             };
             like_matches(text, pattern) != *negated
+        }
+        Condition::ColumnCompare { left, op, right } => {
+            let (Some(first), Some(second)) = (row.get(left), row.get(right)) else {
+                return false;
+            };
+            let ordering = compare_values(first, second);
+            match op {
+                Comparison::Eq => ordering == Ordering::Equal,
+                Comparison::NotEq => ordering != Ordering::Equal,
+                Comparison::Lt => ordering == Ordering::Less,
+                Comparison::LtEq => ordering != Ordering::Greater,
+                Comparison::Gt => ordering == Ordering::Greater,
+                Comparison::GtEq => ordering != Ordering::Less,
+            }
         }
         Condition::Constant(value) => *value,
         Condition::InSubquery { .. } | Condition::Exists { .. } => false,
@@ -4333,6 +4500,40 @@ mod tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn update_from_and_delete_using() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE users (id, name, balance)")
+            .unwrap();
+        db.execute("CREATE TABLE bonuses (user_id, amount)")
+            .unwrap();
+        db.execute("INSERT INTO users (id, name, balance) VALUES ('1', 'Mateo', 0)")
+            .unwrap();
+        db.execute("INSERT INTO users (id, name, balance) VALUES ('2', 'Ada', 5)")
+            .unwrap();
+        db.execute("INSERT INTO bonuses (user_id, amount) VALUES ('1', 100)")
+            .unwrap();
+
+        let result = db
+            .execute("UPDATE users SET balance = bonuses.amount FROM bonuses WHERE users.id = bonuses.user_id")
+            .unwrap();
+        assert_eq!(result, QueryResult::Affected(1));
+        assert_eq!(
+            db.get("users", "1").unwrap().get("balance"),
+            Some(&json!(100))
+        );
+        assert_eq!(
+            db.get("users", "2").unwrap().get("balance"),
+            Some(&json!(5))
+        );
+
+        let result = db
+            .execute("DELETE FROM users USING bonuses WHERE users.id = bonuses.user_id")
+            .unwrap();
+        assert_eq!(result, QueryResult::Affected(1));
+        assert_eq!(db.len("users"), 1);
     }
 
     #[test]

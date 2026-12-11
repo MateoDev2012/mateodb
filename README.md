@@ -141,6 +141,9 @@ Scalar functions: `LOWER`, `UPPER`, `LENGTH`, `COALESCE`, `NULLIF`, `ABS` and `R
 
 `CASE WHEN ... THEN ... ELSE ... END` expressions in projections.
 
+`UPDATE ... SET col = other.col FROM other WHERE ...` and
+`DELETE FROM t USING other WHERE ...`, plus column-to-column comparisons.
+
 Multi-column `GROUP BY a, b`, multi-column `ORDER BY a, b [NULLS FIRST|LAST]`,
 `COUNT(DISTINCT col)` and other aggregate `DISTINCT` modifiers,
 `CREATE TABLE ... AS SELECT ...` and `ALTER TABLE ... RENAME TO ...`.

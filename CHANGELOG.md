@@ -32,6 +32,8 @@ All notable changes to this project are documented in this file.
 - `INSERT INTO ... SELECT ...`.
 - `RETURNING` clause on `INSERT`, `UPDATE` and `DELETE`.
 - Table aliases and aggregate `FILTER (WHERE ...)`.
+- `UPDATE ... FROM`, `DELETE ... USING` and column-to-column comparisons in
+  `WHERE`.
 - Client transaction helpers: `begin`, `commit`, `rollback`, `get_in`,
   `put_in` and `delete_in`.
 - `mateodb-cli check` and `mateodb-cli compact`.
