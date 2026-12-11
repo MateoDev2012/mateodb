@@ -442,6 +442,15 @@ pub fn handle_request(
         .collect();
     let method = request.method.as_str();
     let session = request.headers.get("x-transaction-id").map(String::as_str);
+    let query = request
+        .path
+        .split_once('?')
+        .map(|(_, query)| query)
+        .unwrap_or("");
+    let limit = query_param(query, "limit").and_then(|value| value.parse::<usize>().ok());
+    let offset = query_param(query, "offset")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
 
     let permissions = match authenticate(gate, token, request) {
         Ok(permissions) => permissions,
@@ -486,9 +495,17 @@ pub fn handle_request(
         }
         ("GET", [v1, collection]) if v1 == "v1" => {
             let db = engine.read().unwrap_or_else(|err| err.into_inner());
+            let total = db.len(collection);
+            let mut keys = db.keys(collection);
+            if offset > 0 {
+                keys = keys.into_iter().skip(offset).collect();
+            }
+            if let Some(limit) = limit {
+                keys.truncate(limit);
+            }
             Response::json(
                 200,
-                json!({ "collection": collection, "keys": db.keys(collection) }),
+                json!({ "collection": collection, "keys": keys, "total": total }),
             )
         }
         ("GET", [v1, collection, key]) if v1 == "v1" => {
@@ -694,6 +711,14 @@ fn write_response<S: Write>(stream: &mut S, response: &Response) -> Result<()> {
     stream.write_all(&response.body)?;
     stream.flush()?;
     Ok(())
+}
+
+fn query_param(query: &str, name: &str) -> Option<String> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| percent_decode(value))
 }
 
 fn percent_decode(input: &str) -> String {

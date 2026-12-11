@@ -67,6 +67,22 @@ impl Client {
         self.request("GET", &path, None)
     }
 
+    /// Lists a page of keys of a collection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request fails.
+    pub fn keys_page(&self, collection: &str, limit: usize, offset: usize) -> Result<Value> {
+        self.request(
+            "GET",
+            &format!(
+                "/v1/{}?limit={limit}&offset={offset}",
+                encode_segment(collection)
+            ),
+            None,
+        )
+    }
+
     /// Reads a document.
     ///
     /// # Errors

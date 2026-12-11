@@ -220,7 +220,7 @@ cargo run --bin mateodb-server -- --data ./data --addr 127.0.0.1:7700 --token se
 | --- | --- | --- |
 | `GET` | `/health` | Health check |
 | `GET` | `/v1` | List collections |
-| `GET` | `/v1/{collection}` | List keys of a collection |
+| `GET` | `/v1/{collection}?limit=&offset=` | List keys of a collection (paginated) |
 | `GET` | `/v1/{collection}/{key}` | Read a document |
 | `PUT` | `/v1/{collection}/{key}` | Write a JSON document |
 | `DELETE` | `/v1/{collection}/{key}` | Delete a document |

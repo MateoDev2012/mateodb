@@ -34,6 +34,7 @@ All notable changes to this project are documented in this file.
 - Table aliases and aggregate `FILTER (WHERE ...)`.
 - `UPDATE ... FROM`, `DELETE ... USING` and column-to-column comparisons in
   `WHERE`.
+- Pagination on collection listings (`?limit=&offset=`) and `Client::keys_page`.
 - Client transaction helpers: `begin`, `commit`, `rollback`, `get_in`,
   `put_in` and `delete_in`.
 - `mateodb-cli check` and `mateodb-cli compact`.

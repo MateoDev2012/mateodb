@@ -65,6 +65,14 @@ fn server_and_client_roundtrip() {
         json!({ "name": "Mateo" })
     );
 
+    // Pagination.
+    client.put("paged", "a", &json!(1)).unwrap();
+    client.put("paged", "b", &json!(2)).unwrap();
+    client.put("paged", "c", &json!(3)).unwrap();
+    let page = client.keys_page("paged", 2, 1).unwrap();
+    assert_eq!(page["keys"], json!(["b", "c"]));
+    assert_eq!(page["total"], json!(3));
+
     // Rolled-back transaction.
     let begin = client.begin().unwrap();
     let transaction = begin["transaction"].as_str().unwrap();
