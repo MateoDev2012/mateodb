@@ -2374,6 +2374,25 @@ fn rename_column(
         }
     }
     db.set(SCHEMA_COLLECTION, table, schema.to_json())?;
+    for (index_name, columns, unique) in indexes_for_table(db, table) {
+        if columns.iter().any(|column| column == from) {
+            let columns: Vec<String> = columns
+                .into_iter()
+                .map(|column| {
+                    if column == from {
+                        to.to_string()
+                    } else {
+                        column
+                    }
+                })
+                .collect();
+            db.set(
+                INDEX_COLLECTION,
+                &index_name,
+                json!({ "table": table, "columns": columns, "unique": unique }),
+            )?;
+        }
+    }
     Ok(QueryResult::Ok)
 }
 
@@ -5323,6 +5342,19 @@ mod tests {
             db.execute("INSERT INTO t (id, v) VALUES ('2', 'nope')"),
             Err(SqlError::Execution(_))
         ));
+    }
+
+    #[test]
+    fn rename_column_updates_index_metadata() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE t (id, v)").unwrap();
+        db.execute("CREATE INDEX idx_v ON t (v)").unwrap();
+        db.execute("ALTER TABLE t RENAME COLUMN v TO value")
+            .unwrap();
+        match db.execute("SHOW INDEXES").unwrap() {
+            QueryResult::Rows(rows) => assert_eq!(rows[0]["columns"], json!(["value"])),
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     #[test]

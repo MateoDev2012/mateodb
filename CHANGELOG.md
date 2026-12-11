@@ -36,6 +36,7 @@ All notable changes to this project are documented in this file.
 - `SHOW INDEXES` and `SHOW VIEWS`.
 - `ALTER TABLE ... ALTER COLUMN ... SET/DROP NOT NULL`.
 - `ALTER TABLE ... ALTER COLUMN ... TYPE <type>` (validates existing rows).
+- Renaming a column now updates the metadata of indexes that use it.
 - Table aliases and aggregate `FILTER (WHERE ...)`.
 - `UPDATE ... FROM`, `DELETE ... USING` and column-to-column comparisons in
   `WHERE`.
