@@ -31,6 +31,7 @@ All notable changes to this project are documented in this file.
 - Common table expressions: `WITH name AS (SELECT ...) SELECT ...`.
 - `INSERT INTO ... SELECT ...`.
 - `RETURNING` clause on `INSERT`, `UPDATE` and `DELETE`.
+- Table aliases and aggregate `FILTER (WHERE ...)`.
 - `CASE WHEN ... THEN ... ELSE ... END` in projections.
 - Multi-column `GROUP BY` and multi-column `ORDER BY` with `NULLS FIRST/LAST`.
 - `DISTINCT` inside aggregate functions (`COUNT(DISTINCT col)`, ...).

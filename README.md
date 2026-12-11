@@ -134,6 +134,9 @@ VALUES`, `SELECT` with `WHERE`/`AND`/`OR`, `INNER JOIN`, `LEFT JOIN`,
 
 `RETURNING` on `INSERT`, `UPDATE` and `DELETE` to get the affected rows back.
 
+Table aliases (`FROM users u`, `JOIN orders o ON ...`) and aggregate
+`FILTER (WHERE ...)`.
+
 `CASE WHEN ... THEN ... ELSE ... END` expressions in projections.
 
 Multi-column `GROUP BY a, b`, multi-column `ORDER BY a, b [NULLS FIRST|LAST]`,

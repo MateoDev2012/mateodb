@@ -241,6 +241,7 @@ enum Statement {
     },
     Select {
         table: String,
+        alias: Option<String>,
         projection: Projection,
         filter: Option<Condition>,
         joins: Vec<Join>,
@@ -361,6 +362,7 @@ enum SelectItem {
         function: AggregateFn,
         column: Option<String>,
         distinct: bool,
+        filter: Option<Condition>,
         alias: Option<String>,
     },
     Window {
@@ -407,6 +409,7 @@ enum AggregateFn {
 #[derive(Debug, Clone)]
 struct Join {
     table: String,
+    alias: Option<String>,
     left: String,
     right: String,
     kind: JoinKind,
@@ -1110,6 +1113,7 @@ impl Parser {
         };
         self.expect_keyword("FROM")?;
         let table = self.ident()?;
+        let alias = self.parse_table_alias()?;
 
         let mut joins = Vec::new();
         loop {
@@ -1125,6 +1129,7 @@ impl Parser {
                 break;
             };
             let join_table = self.ident()?;
+            let join_alias = self.parse_table_alias()?;
             self.expect_keyword("ON")?;
             let left = self.column_ref()?;
             let op = self.next_op()?;
@@ -1134,6 +1139,7 @@ impl Parser {
             let right = self.column_ref()?;
             joins.push(Join {
                 table: join_table,
+                alias: join_alias,
                 left,
                 right,
                 kind,
@@ -1203,6 +1209,7 @@ impl Parser {
         };
         Ok(Statement::Select {
             table,
+            alias,
             projection,
             filter,
             joins,
@@ -1313,7 +1320,19 @@ impl Parser {
                     Some(self.column_ref()?)
                 };
                 self.expect_symbol(')')?;
+                let filter = if self.eat_keyword("FILTER") {
+                    self.expect_symbol('(')?;
+                    self.expect_keyword("WHERE")?;
+                    let condition = self.parse_condition()?;
+                    self.expect_symbol(')')?;
+                    Some(condition)
+                } else {
+                    None
+                };
                 if self.eat_keyword("OVER") {
+                    if filter.is_some() {
+                        return Err(self.error("FILTER is not supported together with OVER"));
+                    }
                     let (partition_by, order) = self.parse_window_spec()?;
                     let function = match (aggregate, window) {
                         (Some(aggregate), _) => WindowFn::Aggregate(aggregate),
@@ -1338,6 +1357,7 @@ impl Parser {
                     function: aggregate.expect("checked above"),
                     column,
                     distinct,
+                    filter,
                     alias,
                 });
             }
@@ -1345,6 +1365,20 @@ impl Parser {
         let name = self.column_ref()?;
         let alias = self.parse_alias()?;
         Ok(SelectItem::Column { name, alias })
+    }
+
+    fn parse_table_alias(&mut self) -> Result<Option<String>, SqlError> {
+        if self.eat_keyword("AS") {
+            return Ok(Some(self.ident()?));
+        }
+        match self.peek() {
+            Some(Token::Word(word)) if !is_reserved_table_word(word) => {
+                let alias = word.clone();
+                self.position += 1;
+                Ok(Some(alias))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn parse_window_spec(&mut self) -> Result<WindowSpec, SqlError> {
@@ -1634,6 +1668,32 @@ impl Parser {
             position: self.position,
         }
     }
+}
+
+fn is_reserved_table_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "WHERE"
+            | "JOIN"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "FULL"
+            | "ON"
+            | "GROUP"
+            | "HAVING"
+            | "ORDER"
+            | "LIMIT"
+            | "OFFSET"
+            | "UNION"
+            | "INTERSECT"
+            | "EXCEPT"
+            | "SET"
+            | "RETURNING"
+            | "VALUES"
+            | "FILTER"
+            | "OVER"
+    )
 }
 
 fn number_value(number: f64) -> Value {
@@ -2084,6 +2144,7 @@ fn run_with(
         }
         Statement::Select {
             table,
+            alias,
             projection,
             filter,
             joins,
@@ -2096,6 +2157,7 @@ fn run_with(
         } => select(
             db,
             &table,
+            alias.as_deref(),
             &projection,
             filter.as_ref(),
             &joins,
@@ -2454,6 +2516,7 @@ fn plan(filter: Option<&Condition>, in_transaction: bool, indexed: bool) -> Plan
 fn select(
     db: &mut MateoDB,
     table: &str,
+    alias: Option<&str>,
     projection: &Projection,
     filter: Option<&Condition>,
     joins: &[Join],
@@ -2514,7 +2577,8 @@ fn select(
         }
     };
 
-    let mut rows: Vec<Value> = base_rows.iter().map(|row| qualify(table, row)).collect();
+    let source = alias.unwrap_or(table);
+    let mut rows: Vec<Value> = base_rows.iter().map(|row| qualify(source, row)).collect();
 
     for join in joins {
         let right_rows: Vec<Value> = if let Some(rows) = ctes.get(&join.table) {
@@ -2532,9 +2596,10 @@ fn select(
             }
         } else {
             ensure_table(db, &join.table)?;
+            let join_source = join.alias.as_deref().unwrap_or(&join.table);
             db.entries(&join.table)
                 .into_iter()
-                .map(|(_, value)| qualify(&join.table, value))
+                .map(|(_, value)| qualify(join_source, value))
                 .collect()
         };
         let mut joined = Vec::new();
@@ -2754,14 +2819,23 @@ fn aggregate_row(projection: &Projection, rows: &[Value]) -> Value {
                         function,
                         column,
                         distinct,
+                        filter,
                         alias,
                     } => {
                         let key = alias
                             .clone()
                             .unwrap_or_else(|| aggregate_name(*function, column.as_deref()));
+                        let filtered: Vec<Value> = match filter {
+                            Some(condition) => rows
+                                .iter()
+                                .filter(|row| row_matches(row, condition))
+                                .cloned()
+                                .collect(),
+                            None => rows.to_vec(),
+                        };
                         out.insert(
                             key,
-                            aggregate_value(*function, column.as_deref(), *distinct, rows),
+                            aggregate_value(*function, column.as_deref(), *distinct, &filtered),
                         );
                     }
                     SelectItem::Case {
@@ -4027,6 +4101,37 @@ mod tests {
             QueryResult::Rows(vec![json!({ "id": "1", "v": 20 })])
         );
         assert_eq!(db.len("t"), 0);
+    }
+
+    #[test]
+    fn table_aliases() {
+        let mut db = database();
+        let result = db
+            .execute("SELECT u.name FROM users AS u WHERE u.age > 18 ORDER BY u.name")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(
+                    rows,
+                    vec![json!({ "u.name": "Ada" }), json!({ "u.name": "Mateo" })]
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn aggregate_filter() {
+        let mut db = database();
+        let result = db
+            .execute(
+                "SELECT COUNT(*) FILTER (WHERE age >= 18) AS adults, COUNT(*) AS total FROM users",
+            )
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => assert_eq!(rows[0], json!({ "adults": 2, "total": 3 })),
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     #[test]
