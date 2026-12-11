@@ -340,6 +340,7 @@ enum Statement {
     Truncate {
         table: String,
     },
+    Vacuum,
     Explain(Box<Statement>),
     ExplainAnalyze(Box<Statement>),
     Compound {
@@ -931,6 +932,13 @@ impl Parser {
                 Statement::Truncate {
                     table: self.ident()?,
                 }
+            }
+            "VACUUM" => {
+                self.eat_keyword("TABLE");
+                if !matches!(self.peek(), None | Some(Token::Symbol(';'))) {
+                    self.ident()?;
+                }
+                Statement::Vacuum
             }
             "EXPLAIN" => {
                 let analyze = self.eat_keyword("ANALYZE");
@@ -2695,6 +2703,10 @@ fn run_with(
         Statement::ShowTables => show_tables(db),
         Statement::Describe { table } => describe(db, &table),
         Statement::Truncate { table } => truncate(db, &table),
+        Statement::Vacuum => {
+            db.compact()?;
+            Ok(QueryResult::Ok)
+        }
         Statement::Explain(statement) => explain(db, &statement),
         Statement::ExplainAnalyze(statement) => {
             let plan = explain_value(db, &statement);
@@ -5077,6 +5089,28 @@ mod tests {
         db.execute("INSERT INTO t (id, v) VALUES ('3', 30) ON CONFLICT (id) DO UPDATE SET v = 30")
             .unwrap();
         assert_eq!(db.get("t", "3").unwrap().get("v"), Some(&json!(30)));
+    }
+
+    #[test]
+    fn vacuum_checkpoints_and_keeps_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "mateodb-vacuum-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let mut db = MateoDB::open(&dir).unwrap();
+            db.execute("CREATE TABLE t (id, v)").unwrap();
+            db.execute("INSERT INTO t (id, v) VALUES ('1', 1)").unwrap();
+            db.execute("VACUUM").unwrap();
+            db.execute("INSERT INTO t (id, v) VALUES ('2', 2)").unwrap();
+        }
+        let db = MateoDB::open(&dir).unwrap();
+        assert_eq!(db.len("t"), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

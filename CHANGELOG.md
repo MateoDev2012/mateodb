@@ -32,6 +32,7 @@ All notable changes to this project are documented in this file.
 - `INSERT INTO ... SELECT ...`.
 - `RETURNING` clause on `INSERT`, `UPDATE` and `DELETE`.
 - Multi-row `INSERT ... VALUES (...), (...)`.
+- SQL `VACUUM` (checkpoints the WAL into a snapshot).
 - Table aliases and aggregate `FILTER (WHERE ...)`.
 - `UPDATE ... FROM`, `DELETE ... USING` and column-to-column comparisons in
   `WHERE`.
