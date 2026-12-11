@@ -83,6 +83,15 @@ impl QueryResult {
 }
 
 impl MateoDB {
+    /// Parses and executes every ';'-separated statement in sql.
+    ///
+    /// # Errors
+    ///
+    /// Returns [SqlError] when any statement is invalid or fails.
+    pub fn execute_script(&mut self, sql: &str) -> Result<Vec<QueryResult>, SqlError> {
+        execute_script(self, sql)
+    }
+
     /// Parses and executes one SQL statement.
     ///
     /// # Errors
@@ -102,6 +111,32 @@ pub fn execute(db: &mut MateoDB, sql: &str) -> Result<QueryResult, SqlError> {
     let tokens = tokenize(sql)?;
     let statement = Parser::new(tokens).parse_statement()?;
     run(db, statement)
+}
+
+/// Parses and executes every ';'-separated statement in sql.
+///
+/// # Errors
+///
+/// Returns [SqlError] when any statement is invalid or fails.
+pub fn execute_script(db: &mut MateoDB, sql: &str) -> Result<Vec<QueryResult>, SqlError> {
+    let tokens = tokenize(sql)?;
+    let mut results = Vec::new();
+    let mut current = Vec::new();
+    for token in tokens {
+        if token == Token::Symbol(';') {
+            if !current.is_empty() {
+                let statement = Parser::new(std::mem::take(&mut current)).parse_statement()?;
+                results.push(run(db, statement)?);
+            }
+        } else {
+            current.push(token);
+        }
+    }
+    if !current.is_empty() {
+        let statement = Parser::new(current).parse_statement()?;
+        results.push(run(db, statement)?);
+    }
+    Ok(results)
 }
 
 // ---------------------------------------------------------------------------
@@ -306,6 +341,7 @@ enum Statement {
         table: String,
     },
     Explain(Box<Statement>),
+    ExplainAnalyze(Box<Statement>),
     Compound {
         left: Box<Statement>,
         op: SetOp,
@@ -848,7 +884,15 @@ impl Parser {
                     table: self.ident()?,
                 }
             }
-            "EXPLAIN" => Statement::Explain(Box::new(self.parse_statement()?)),
+            "EXPLAIN" => {
+                let analyze = self.eat_keyword("ANALYZE");
+                let statement = Box::new(self.parse_statement()?);
+                if analyze {
+                    Statement::ExplainAnalyze(statement)
+                } else {
+                    Statement::Explain(statement)
+                }
+            }
             "SHOW" => {
                 self.expect_keyword("TABLES")?;
                 Statement::ShowTables
@@ -2293,7 +2337,11 @@ fn validate_unique_indexes(
 }
 
 fn explain(db: &MateoDB, statement: &Statement) -> Result<QueryResult, SqlError> {
-    let plan = match statement {
+    Ok(QueryResult::Rows(vec![explain_value(db, statement)]))
+}
+
+fn explain_value(db: &MateoDB, statement: &Statement) -> Value {
+    match statement {
         Statement::Select {
             table,
             filter,
@@ -2319,8 +2367,7 @@ fn explain(db: &MateoDB, statement: &Statement) -> Result<QueryResult, SqlError>
             }
         }
         _ => json!({ "plan": "NonQueryStatement" }),
-    };
-    Ok(QueryResult::Rows(vec![plan]))
+    }
 }
 
 fn run(db: &mut MateoDB, statement: Statement) -> Result<QueryResult, SqlError> {
@@ -2512,6 +2559,23 @@ fn run_with(
         Statement::Describe { table } => describe(db, &table),
         Statement::Truncate { table } => truncate(db, &table),
         Statement::Explain(statement) => explain(db, &statement),
+        Statement::ExplainAnalyze(statement) => {
+            let plan = explain_value(db, &statement);
+            let start = std::time::Instant::now();
+            let result = run_with(db, *statement, ctes)?;
+            let elapsed = start.elapsed();
+            let rows = match &result {
+                QueryResult::Rows(rows) => rows.len(),
+                QueryResult::Affected(count) => *count,
+                QueryResult::Ok => 0,
+            };
+            Ok(QueryResult::Rows(vec![json!({
+                "plan": plan,
+                "analyze": true,
+                "rows": rows,
+                "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
+            })]))
+        }
         Statement::Compound { left, op, right } => {
             let left = run_with(db, *left, ctes)?;
             let right = run_with(db, *right, ctes)?;
@@ -4707,6 +4771,37 @@ mod tests {
             .unwrap();
         db.execute("INSERT INTO t (id) VALUES ('3')").unwrap();
         assert_eq!(db.get("t", "3").unwrap().get("status"), None);
+    }
+
+    #[test]
+    fn execute_script_runs_every_statement() {
+        let mut db = MateoDB::in_memory();
+        let results = db
+            .execute_script(
+                "CREATE TABLE t (id); INSERT INTO t (id) VALUES ('1'); INSERT INTO t (id) VALUES ('2'); SELECT id FROM t ORDER BY id;",
+            )
+            .unwrap();
+        assert_eq!(results.len(), 4);
+        match results.last().unwrap() {
+            QueryResult::Rows(rows) => assert_eq!(rows.len(), 2),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn explain_analyze_reports_rows_and_time() {
+        let mut db = database();
+        let result = db
+            .execute("EXPLAIN ANALYZE SELECT * FROM users WHERE age = 20")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows[0]["analyze"], json!(true));
+                assert_eq!(rows[0]["rows"], json!(1));
+                assert!(rows[0]["elapsed_ms"].is_number());
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     #[test]

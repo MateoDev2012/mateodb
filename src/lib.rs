@@ -49,5 +49,7 @@ pub mod store;
 pub use client::Client;
 pub use error::{MateoDBError, Result};
 pub use server::{run, ServerConfig};
-pub use sql::{execute as execute_sql, QueryResult, SqlError};
+pub use sql::{
+    execute as execute_sql, execute_script as execute_sql_script, QueryResult, SqlError,
+};
 pub use store::{IsolationLevel, MateoDB};

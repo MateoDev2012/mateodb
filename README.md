@@ -142,6 +142,9 @@ Column `DEFAULT` values, `INSERT ... DEFAULT VALUES` and
 
 `SELECT` without `FROM` for constant expressions (`SELECT 1 AS one`).
 
+`execute_script` runs multiple ';'-separated statements, and
+`EXPLAIN ANALYZE` executes a statement and reports rows plus elapsed time.
+
 Scalar functions: `LOWER`, `UPPER`, `LENGTH`, `COALESCE`, `NULLIF`, `ABS` and `ROUND`.
 
 `CASE WHEN ... THEN ... ELSE ... END` expressions in projections.
