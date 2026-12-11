@@ -83,6 +83,29 @@ impl Client {
         )
     }
 
+    /// Lists a page of keys filtered by prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request fails.
+    pub fn keys_prefix(
+        &self,
+        collection: &str,
+        prefix: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value> {
+        self.request(
+            "GET",
+            &format!(
+                "/v1/{}?prefix={}&limit={limit}&offset={offset}",
+                encode_segment(collection),
+                encode_segment(prefix)
+            ),
+            None,
+        )
+    }
+
     /// Reads a document.
     ///
     /// # Errors

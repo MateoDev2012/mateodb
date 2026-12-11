@@ -451,6 +451,7 @@ pub fn handle_request(
     let offset = query_param(query, "offset")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
+    let prefix = query_param(query, "prefix");
 
     let permissions = match authenticate(gate, token, request) {
         Ok(permissions) => permissions,
@@ -495,8 +496,11 @@ pub fn handle_request(
         }
         ("GET", [v1, collection]) if v1 == "v1" => {
             let db = engine.read().unwrap_or_else(|err| err.into_inner());
-            let total = db.len(collection);
             let mut keys = db.keys(collection);
+            if let Some(prefix) = &prefix {
+                keys.retain(|key| key.starts_with(prefix));
+            }
+            let total = keys.len();
             if offset > 0 {
                 keys = keys.into_iter().skip(offset).collect();
             }
@@ -684,8 +688,16 @@ fn handle_connection<S: Read + Write>(
         headers,
         body,
     };
+    let start = Instant::now();
     let response = handle_request(engine, gate, token, &request);
     gate.metrics().record(response.status);
+    eprintln!(
+        "{} {} -> {} ({} ms)",
+        request.method,
+        request.path,
+        response.status,
+        start.elapsed().as_millis()
+    );
     write_response(reader.get_mut(), &response)
 }
 
@@ -910,6 +922,37 @@ mod tests {
 
         let missing = request("GET", "/v1/users/1", "");
         assert_eq!(handle_request(&engine, &gate, None, &missing).status, 401);
+    }
+
+    #[test]
+    fn collection_listing_pagination_and_prefix() {
+        let engine = RwLock::new(MateoDB::in_memory());
+        let gate = TransactionGate::new();
+        for key in ["user:1", "user:2", "guild:1"] {
+            let put = request("PUT", &format!("/v1/c/{key}"), "1");
+            assert_eq!(handle_request(&engine, &gate, None, &put).status, 200);
+        }
+        let response = handle_request(
+            &engine,
+            &gate,
+            None,
+            &request("GET", "/v1/c?prefix=user:&limit=1&offset=1", ""),
+        );
+        let value: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(value["total"], json!(2));
+        assert_eq!(value["keys"], json!(["user:2"]));
+    }
+
+    #[test]
+    fn metrics_endpoint() {
+        let engine = RwLock::new(MateoDB::in_memory());
+        let gate = TransactionGate::new();
+        let response = handle_request(&engine, &gate, None, &request("GET", "/metrics", ""));
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "text/plain; version=0.0.4");
+        let body = String::from_utf8(response.body).unwrap();
+        assert!(body.contains("mateodb_requests_total"));
+        assert!(body.contains("mateodb_open_transactions"));
     }
 
     #[test]

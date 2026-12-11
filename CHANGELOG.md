@@ -44,7 +44,9 @@ All notable changes to this project are documented in this file.
 - `RIGHT JOIN` and `FULL JOIN` (with optional `OUTER`).
 - Segmented WAL: the log rotates into `wal-NNNNNN.log` files and every
   segment is replayed on open; checkpoints collapse them back into one.
-- Pagination on collection listings (`?limit=&offset=`) and `Client::keys_page`.
+- Pagination on collection listings (`?limit=&offset=`), key prefix filtering
+  (`?prefix=`), `Client::keys_page` and `Client::keys_prefix`.
+- One-line request logging on the server (method, path, status, duration).
 - Client transaction helpers: `begin`, `commit`, `rollback`, `get_in`,
   `put_in` and `delete_in`.
 - `mateodb-cli check` and `mateodb-cli compact`.
