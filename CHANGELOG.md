@@ -31,6 +31,7 @@ All notable changes to this project are documented in this file.
 - Common table expressions: `WITH name AS (SELECT ...) SELECT ...`.
 - `INSERT INTO ... SELECT ...`.
 - `RETURNING` clause on `INSERT`, `UPDATE` and `DELETE`.
+- Multi-row `INSERT ... VALUES (...), (...)`.
 - Table aliases and aggregate `FILTER (WHERE ...)`.
 - `UPDATE ... FROM`, `DELETE ... USING` and column-to-column comparisons in
   `WHERE`.

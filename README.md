@@ -130,6 +130,7 @@ VALUES`, `SELECT` with `WHERE`/`AND`/`OR`, `INNER JOIN`, `LEFT JOIN`, `RIGHT JOI
 `ORDER BY`, `LIMIT`/`OFFSET`, `BETWEEN`, `LIKE`, `IN`, `DISTINCT`,
 `UPDATE ... SET` and `DELETE FROM`.
 
+Multi-row `INSERT INTO ... VALUES (...), (...)` and
 `INSERT INTO ... SELECT ...` for copying rows between tables.
 
 `RETURNING` on `INSERT`, `UPDATE` and `DELETE` to get the affected rows back.

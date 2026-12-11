@@ -265,7 +265,7 @@ enum Statement {
     Insert {
         table: String,
         columns: Vec<String>,
-        values: Vec<Value>,
+        values: Vec<Vec<Value>>,
         conflict: Option<ConflictAction>,
         returning: Option<Projection>,
     },
@@ -1223,7 +1223,7 @@ impl Parser {
             return Ok(Statement::Insert {
                 table,
                 columns: Vec::new(),
-                values: Vec::new(),
+                values: vec![Vec::new()],
                 conflict: None,
                 returning,
             });
@@ -1244,14 +1244,21 @@ impl Parser {
             });
         }
         self.expect_keyword("VALUES")?;
-        self.expect_symbol('(')?;
-        let mut values = vec![self.literal()?];
-        while self.eat_symbol(',') {
-            values.push(self.literal()?);
-        }
-        self.expect_symbol(')')?;
-        if columns.len() != values.len() {
-            return Err(self.error("column/value count mismatch"));
+        let mut rows = Vec::new();
+        loop {
+            self.expect_symbol('(')?;
+            let mut values = vec![self.literal()?];
+            while self.eat_symbol(',') {
+                values.push(self.literal()?);
+            }
+            self.expect_symbol(')')?;
+            if columns.len() != values.len() {
+                return Err(self.error("column/value count mismatch"));
+            }
+            rows.push(values);
+            if !self.eat_symbol(',') {
+                break;
+            }
         }
 
         let mut conflict = None;
@@ -1287,7 +1294,7 @@ impl Parser {
         Ok(Statement::Insert {
             table,
             columns,
-            values,
+            values: rows,
             conflict,
             returning,
         })
@@ -2562,7 +2569,7 @@ fn run_with(
                     .map(|column| row.get(column).cloned().unwrap_or(Value::Null))
                     .collect();
                 if let QueryResult::Affected(count) =
-                    insert(db, &table, columns.clone(), values, None, None)?
+                    insert(db, &table, columns.clone(), vec![values], None, None)?
                 {
                     affected += count;
                 }
@@ -2678,7 +2685,7 @@ fn run_with(
                     _ => continue,
                 };
                 if let QueryResult::Affected(count) =
-                    insert(db, &name, columns, values, None, None)?
+                    insert(db, &name, columns, vec![values], None, None)?
                 {
                     affected += count;
                 }
@@ -2878,64 +2885,72 @@ fn insert(
     db: &mut MateoDB,
     table: &str,
     columns: Vec<String>,
-    values: Vec<Value>,
+    rows: Vec<Vec<Value>>,
     conflict: Option<ConflictAction>,
     returning: Option<Projection>,
 ) -> Result<QueryResult, SqlError> {
     ensure_table(db, table)?;
     let schema = load_schema(db, table)?;
-    let mut row = Map::new();
-    for (column, value) in columns.into_iter().zip(values) {
-        row.insert(column, value);
-    }
-    for column in &schema.columns {
-        if !row.contains_key(&column.name) {
-            if let Some(default) = &column.default {
-                row.insert(column.name.clone(), default.clone());
-            }
+    let mut affected = 0;
+    let mut returned = Vec::new();
+
+    for values in rows {
+        let mut row = Map::new();
+        for (column, value) in columns.iter().cloned().zip(values) {
+            row.insert(column, value);
         }
-    }
-    let row = Value::Object(row);
-    let key = match row.get("id") {
-        Some(Value::String(id)) => id.clone(),
-        Some(Value::Number(id)) => id.to_string(),
-        Some(_) => return Err(SqlError::Execution("id must be a string or number".into())),
-        None => next_row_key(db)?,
-    };
-    if let Some(existing) = db.get(table, &key).cloned() {
-        match conflict {
-            Some(ConflictAction::DoNothing) => {
-                return Ok(match returning {
-                    Some(_) => QueryResult::Rows(Vec::new()),
-                    None => QueryResult::Affected(0),
-                })
-            }
-            Some(ConflictAction::DoUpdate(assignments)) => {
-                let mut updated = existing;
-                if let Some(object) = updated.as_object_mut() {
-                    for (column, value) in assignments {
-                        object.insert(column, value);
-                    }
+        for column in &schema.columns {
+            if !row.contains_key(&column.name) {
+                if let Some(default) = &column.default {
+                    row.insert(column.name.clone(), default.clone());
                 }
-                let schema = load_schema(db, table)?;
-                validate_row(db, table, &schema, &updated, Some(&key))?;
-                validate_unique_indexes(db, table, &updated, Some(&key))?;
-                let returned = returning
-                    .as_ref()
-                    .map(|projection| QueryResult::Rows(vec![project(&updated, projection)]));
-                db.set(table, &key, updated)?;
-                return Ok(returned.unwrap_or(QueryResult::Affected(1)));
             }
-            None => return Err(SqlError::Execution(format!("duplicate key {key}"))),
         }
+        let row = Value::Object(row);
+        let key = match row.get("id") {
+            Some(Value::String(id)) => id.clone(),
+            Some(Value::Number(id)) => id.to_string(),
+            Some(_) => return Err(SqlError::Execution("id must be a string or number".into())),
+            None => next_row_key(db)?,
+        };
+
+        if let Some(existing) = db.get(table, &key).cloned() {
+            match &conflict {
+                Some(ConflictAction::DoNothing) => continue,
+                Some(ConflictAction::DoUpdate(assignments)) => {
+                    let mut updated = existing;
+                    if let Some(object) = updated.as_object_mut() {
+                        for (column, value) in assignments {
+                            object.insert(column.clone(), value.clone());
+                        }
+                    }
+                    validate_row(db, table, &schema, &updated, Some(&key))?;
+                    validate_unique_indexes(db, table, &updated, Some(&key))?;
+                    if let Some(projection) = &returning {
+                        returned.push(project(&updated, projection));
+                    }
+                    db.set(table, &key, updated)?;
+                    affected += 1;
+                    continue;
+                }
+                None => return Err(SqlError::Execution(format!("duplicate key {key}"))),
+            }
+        }
+
+        validate_row(db, table, &schema, &row, None)?;
+        validate_unique_indexes(db, table, &row, None)?;
+        if let Some(projection) = &returning {
+            returned.push(project(&row, projection));
+        }
+        db.set(table, &key, row)?;
+        affected += 1;
     }
-    validate_row(db, table, &schema, &row, None)?;
-    validate_unique_indexes(db, table, &row, None)?;
-    let returned = returning
-        .as_ref()
-        .map(|projection| QueryResult::Rows(vec![project(&row, projection)]));
-    db.set(table, &key, row)?;
-    Ok(returned.unwrap_or(QueryResult::Affected(1)))
+
+    if returning.is_some() {
+        Ok(QueryResult::Rows(returned))
+    } else {
+        Ok(QueryResult::Affected(affected))
+    }
 }
 
 fn next_row_key(db: &mut MateoDB) -> Result<String, SqlError> {
@@ -5038,6 +5053,30 @@ mod tests {
             .len(),
             2
         );
+    }
+
+    #[test]
+    fn multi_row_insert() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE t (id TEXT PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        let result = db
+            .execute("INSERT INTO t (id, v) VALUES ('1', 1), ('2', 2), ('3', 3) RETURNING v")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(
+                    rows,
+                    vec![json!({ "v": 1 }), json!({ "v": 2 }), json!({ "v": 3 })]
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+        assert_eq!(db.len("t"), 3);
+
+        db.execute("INSERT INTO t (id, v) VALUES ('3', 30) ON CONFLICT (id) DO UPDATE SET v = 30")
+            .unwrap();
+        assert_eq!(db.get("t", "3").unwrap().get("v"), Some(&json!(30)));
     }
 
     #[test]
