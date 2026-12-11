@@ -2676,6 +2676,9 @@ fn explain_value(db: &MateoDB, statement: &Statement) -> Value {
                 json!({ "plan": "JoinScan", "table": table })
             }
         }
+        Statement::Update { table, .. } => json!({ "plan": "UpdateScan", "table": table }),
+        Statement::Delete { table, .. } => json!({ "plan": "DeleteScan", "table": table }),
+        Statement::Insert { table, .. } => json!({ "plan": "Insert", "table": table }),
         _ => json!({ "plan": "NonQueryStatement" }),
     }
 }
@@ -5374,6 +5377,22 @@ mod tests {
                 assert_eq!(rows[0]["view"], json!("adults"));
                 assert!(rows[0]["sql"].as_str().unwrap().contains("SELECT"));
             }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn explain_write_statements() {
+        let mut db = database();
+        match db
+            .execute("EXPLAIN UPDATE users SET age = 1 WHERE id = '1'")
+            .unwrap()
+        {
+            QueryResult::Rows(rows) => assert_eq!(rows[0]["plan"], json!("UpdateScan")),
+            other => panic!("unexpected result: {other:?}"),
+        }
+        match db.execute("EXPLAIN DELETE FROM users").unwrap() {
+            QueryResult::Rows(rows) => assert_eq!(rows[0]["plan"], json!("DeleteScan")),
             other => panic!("unexpected result: {other:?}"),
         }
     }
