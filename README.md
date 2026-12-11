@@ -25,6 +25,9 @@ Highlights:
 - **Transactions**: snapshot isolation with write-conflict detection.
 - **SQL**: CREATE, INSERT, SELECT, UPDATE and DELETE over collections.
 - **Secondary indexes**: automatic B-tree indexes for SQL filters.
+- **Joins and aggregates**: INNER/LEFT JOIN, GROUP BY, COUNT/SUM/AVG/MIN/MAX.
+- **Typed schemas**: INTEGER, REAL, TEXT, BOOLEAN and JSON columns with
+  NOT NULL, UNIQUE, PRIMARY KEY, CHECK and REFERENCES constraints.
 - **Rust client**: `Client` for the HTTP server.
 - **Thread-safe**: designed to be shared behind a read-write lock.
 - **Zero unsafe code** and no external services required.
@@ -119,8 +122,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Supported: `CREATE TABLE`, `INSERT INTO ... VALUES`, `SELECT` with
-`WHERE`/`AND`/`OR`, `ORDER BY`, `LIMIT`, `UPDATE ... SET` and `DELETE FROM`.
+Supported: `CREATE TABLE` (typed columns and constraints), `INSERT INTO ...
+VALUES`, `SELECT` with `WHERE`/`AND`/`OR`, `INNER JOIN`, `LEFT JOIN`,
+`GROUP BY`, aggregate functions (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`),
+`ORDER BY`, `LIMIT`, `UPDATE ... SET` and `DELETE FROM`.
+
+```sql
+CREATE TABLE users (id TEXT PRIMARY KEY, age INTEGER NOT NULL CHECK (age >= 0));
+CREATE TABLE orders (id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), total REAL);
+
+SELECT users.id, COUNT(*), SUM(orders.total)
+FROM users LEFT JOIN orders ON users.id = orders.user_id
+GROUP BY users.id
+ORDER BY users.id;
+```
+
 Filters on a single indexed column are answered through a B-tree index; more
 complex filters fall back to a scan.
 
@@ -210,6 +226,30 @@ print(get_user("42"))
 ```
 
 A Rust example is included: `cargo run --example discord_bot`.
+
+## Metrics
+
+The server exposes Prometheus-style counters:
+
+```sh
+curl http://127.0.0.1:7700/metrics -H "Authorization: Bearer secret"
+```
+
+Includes requests, errors, SQL queries and whether a transaction is open.
+
+## Admin CLI
+
+```sh
+mateodb-cli info    --data ./data
+mateodb-cli backup  --data ./data --out backup.json
+mateodb-cli restore --data ./data --from backup.json
+```
+
+## Clients
+
+- Rust: `mateodb::Client` (in this crate).
+- Python: `clients/python/mateodb.py` (standard library only).
+- JavaScript: `clients/js/mateodb.js` (fetch-based, ESM).
 
 ## Architecture
 

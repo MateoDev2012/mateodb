@@ -175,7 +175,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
             continue;
         }
         match ch {
-            '(' | ')' | ',' | ';' | '*' => {
+            '(' | ')' | ',' | ';' | '*' | '.' => {
                 tokens.push(Token::Symbol(ch));
                 index += 1;
             }
@@ -207,7 +207,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, SqlError> {
 enum Statement {
     CreateTable {
         name: String,
-        columns: Vec<String>,
+        columns: Vec<ColumnDef>,
     },
     Insert {
         table: String,
@@ -218,6 +218,8 @@ enum Statement {
         table: String,
         projection: Projection,
         filter: Option<Condition>,
+        joins: Vec<Join>,
+        group_by: Option<String>,
         order_by: Option<(String, bool)>,
         limit: Option<usize>,
     },
@@ -235,10 +237,221 @@ enum Statement {
 #[derive(Debug)]
 enum Projection {
     All,
-    Columns(Vec<String>),
+    Items(Vec<SelectItem>),
 }
 
 #[derive(Debug)]
+enum SelectItem {
+    Column(String),
+    Aggregate {
+        function: AggregateFn,
+        column: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AggregateFn {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+#[derive(Debug)]
+struct Join {
+    table: String,
+    left: String,
+    right: String,
+    kind: JoinKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum JoinKind {
+    Inner,
+    Left,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ColumnType {
+    Json,
+    Integer,
+    Real,
+    Text,
+    Boolean,
+}
+
+impl ColumnType {
+    fn parse(word: &str) -> Option<Self> {
+        match word.to_ascii_uppercase().as_str() {
+            "INTEGER" | "INT" => Some(Self::Integer),
+            "REAL" | "FLOAT" | "DOUBLE" => Some(Self::Real),
+            "TEXT" | "STRING" | "VARCHAR" => Some(Self::Text),
+            "BOOLEAN" | "BOOL" => Some(Self::Boolean),
+            "JSON" => Some(Self::Json),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Integer => "integer",
+            Self::Real => "real",
+            Self::Text => "text",
+            Self::Boolean => "boolean",
+        }
+    }
+
+    fn from_str(value: &str) -> Self {
+        match value {
+            "integer" => Self::Integer,
+            "real" => Self::Real,
+            "text" => Self::Text,
+            "boolean" => Self::Boolean,
+            _ => Self::Json,
+        }
+    }
+
+    fn matches(self, value: &Value) -> bool {
+        match self {
+            Self::Json => true,
+            Self::Integer => value.is_i64() || value.is_u64(),
+            Self::Real => value.is_number(),
+            Self::Text => value.is_string(),
+            Self::Boolean => value.is_boolean(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ColumnDef {
+    name: String,
+    column_type: ColumnType,
+    primary_key: bool,
+    not_null: bool,
+    unique: bool,
+    check: Option<Condition>,
+    references: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct Schema {
+    columns: Vec<ColumnDef>,
+}
+
+impl Schema {
+    fn to_json(&self) -> Value {
+        let columns: Vec<Value> = self
+            .columns
+            .iter()
+            .map(|column| {
+                json!({
+                    "name": column.name,
+                    "type": column.column_type.as_str(),
+                    "primary_key": column.primary_key,
+                    "not_null": column.not_null,
+                    "unique": column.unique,
+                    "check": column.check.as_ref().map(condition_to_json),
+                    "references": column.references.as_ref().map(|(table, column)| json!({ "table": table, "column": column })),
+                })
+            })
+            .collect();
+        json!({ "columns": columns })
+    }
+
+    fn from_json(value: &Value) -> Self {
+        let columns = value
+            .get("columns")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Value::String(name) => Some(ColumnDef {
+                            name: name.clone(),
+                            column_type: ColumnType::Json,
+                            primary_key: false,
+                            not_null: false,
+                            unique: false,
+                            check: None,
+                            references: None,
+                        }),
+                        Value::Object(_) => Some(ColumnDef {
+                            name: entry.get("name").and_then(Value::as_str)?.to_string(),
+                            column_type: ColumnType::from_str(
+                                entry.get("type").and_then(Value::as_str).unwrap_or("json"),
+                            ),
+                            primary_key: entry
+                                .get("primary_key")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            not_null: entry
+                                .get("not_null")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            unique: entry
+                                .get("unique")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            check: entry.get("check").and_then(condition_from_json),
+                            references: entry.get("references").and_then(|reference| {
+                                Some((
+                                    reference.get("table")?.as_str()?.to_string(),
+                                    reference.get("column")?.as_str()?.to_string(),
+                                ))
+                            }),
+                        }),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { columns }
+    }
+}
+
+fn condition_to_json(condition: &Condition) -> Value {
+    match condition {
+        Condition::Compare { column, op, value } => json!({
+            "kind": "compare",
+            "column": column,
+            "op": op.as_str(),
+            "value": value,
+        }),
+        Condition::And(left, right) => json!({
+            "kind": "and",
+            "left": condition_to_json(left),
+            "right": condition_to_json(right),
+        }),
+        Condition::Or(left, right) => json!({
+            "kind": "or",
+            "left": condition_to_json(left),
+            "right": condition_to_json(right),
+        }),
+    }
+}
+
+fn condition_from_json(value: &Value) -> Option<Condition> {
+    match value.get("kind")?.as_str()? {
+        "compare" => Some(Condition::Compare {
+            column: value.get("column")?.as_str()?.to_string(),
+            op: Comparison::from_str(value.get("op")?.as_str()?)?,
+            value: value.get("value")?.clone(),
+        }),
+        "and" => Some(Condition::And(
+            Box::new(condition_from_json(value.get("left")?)?),
+            Box::new(condition_from_json(value.get("right")?)?),
+        )),
+        "or" => Some(Condition::Or(
+            Box::new(condition_from_json(value.get("left")?)?),
+            Box::new(condition_from_json(value.get("right")?)?),
+        )),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
 enum Condition {
     Compare {
         column: String,
@@ -257,6 +470,31 @@ enum Comparison {
     LtEq,
     Gt,
     GtEq,
+}
+
+impl Comparison {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::NotEq => "!=",
+            Self::Lt => "<",
+            Self::LtEq => "<=",
+            Self::Gt => ">",
+            Self::GtEq => ">=",
+        }
+    }
+
+    fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "=" => Some(Self::Eq),
+            "!=" => Some(Self::NotEq),
+            "<" => Some(Self::Lt),
+            "<=" => Some(Self::LtEq),
+            ">" => Some(Self::Gt),
+            ">=" => Some(Self::GtEq),
+            _ => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -297,12 +535,57 @@ impl Parser {
         self.expect_keyword("TABLE")?;
         let name = self.ident()?;
         self.expect_symbol('(')?;
-        let mut columns = vec![self.ident()?];
+        let mut columns = vec![self.parse_column_def()?];
         while self.eat_symbol(',') {
-            columns.push(self.ident()?);
+            columns.push(self.parse_column_def()?);
         }
         self.expect_symbol(')')?;
         Ok(Statement::CreateTable { name, columns })
+    }
+
+    fn parse_column_def(&mut self) -> Result<ColumnDef, SqlError> {
+        let name = self.ident()?;
+        let mut column = ColumnDef {
+            name,
+            column_type: ColumnType::Json,
+            primary_key: false,
+            not_null: false,
+            unique: false,
+            check: None,
+            references: None,
+        };
+        if let Some(Token::Word(word)) = self.peek() {
+            if let Some(column_type) = ColumnType::parse(word) {
+                self.position += 1;
+                column.column_type = column_type;
+            }
+        }
+        loop {
+            if self.eat_keyword("PRIMARY") {
+                self.expect_keyword("KEY")?;
+                column.primary_key = true;
+                column.not_null = true;
+                column.unique = true;
+            } else if self.eat_keyword("NOT") {
+                self.expect_keyword("NULL")?;
+                column.not_null = true;
+            } else if self.eat_keyword("UNIQUE") {
+                column.unique = true;
+            } else if self.eat_keyword("CHECK") {
+                self.expect_symbol('(')?;
+                column.check = Some(self.parse_condition()?);
+                self.expect_symbol(')')?;
+            } else if self.eat_keyword("REFERENCES") {
+                let table = self.ident()?;
+                self.expect_symbol('(')?;
+                let referenced = self.ident()?;
+                self.expect_symbol(')')?;
+                column.references = Some((table, referenced));
+            } else {
+                break;
+            }
+        }
+        Ok(column)
     }
 
     fn parse_insert(&mut self) -> Result<Statement, SqlError> {
@@ -335,22 +618,58 @@ impl Parser {
         let projection = if self.eat_symbol('*') {
             Projection::All
         } else {
-            let mut columns = vec![self.ident()?];
+            let mut items = vec![self.parse_select_item()?];
             while self.eat_symbol(',') {
-                columns.push(self.ident()?);
+                items.push(self.parse_select_item()?);
             }
-            Projection::Columns(columns)
+            Projection::Items(items)
         };
         self.expect_keyword("FROM")?;
         let table = self.ident()?;
+
+        let mut joins = Vec::new();
+        loop {
+            let kind = if self.eat_keyword("INNER") {
+                self.expect_keyword("JOIN")?;
+                JoinKind::Inner
+            } else if self.eat_keyword("LEFT") {
+                self.expect_keyword("JOIN")?;
+                JoinKind::Left
+            } else if self.eat_keyword("JOIN") {
+                JoinKind::Inner
+            } else {
+                break;
+            };
+            let join_table = self.ident()?;
+            self.expect_keyword("ON")?;
+            let left = self.column_ref()?;
+            let op = self.next_op()?;
+            if op != "=" {
+                return Err(self.error("only equality joins are supported"));
+            }
+            let right = self.column_ref()?;
+            joins.push(Join {
+                table: join_table,
+                left,
+                right,
+                kind,
+            });
+        }
+
         let filter = if self.eat_keyword("WHERE") {
             Some(self.parse_condition()?)
         } else {
             None
         };
+        let group_by = if self.eat_keyword("GROUP") {
+            self.expect_keyword("BY")?;
+            Some(self.column_ref()?)
+        } else {
+            None
+        };
         let order_by = if self.eat_keyword("ORDER") {
             self.expect_keyword("BY")?;
-            let column = self.ident()?;
+            let column = self.column_ref()?;
             let ascending = if self.eat_keyword("DESC") {
                 false
             } else {
@@ -373,6 +692,8 @@ impl Parser {
             table,
             projection,
             filter,
+            joins,
+            group_by,
             order_by,
             limit,
         })
@@ -417,6 +738,41 @@ impl Parser {
         Ok(Statement::Delete { table, filter })
     }
 
+    fn parse_select_item(&mut self) -> Result<SelectItem, SqlError> {
+        let function = match self.peek() {
+            Some(Token::Word(word)) => match word.to_ascii_uppercase().as_str() {
+                "COUNT" => Some(AggregateFn::Count),
+                "SUM" => Some(AggregateFn::Sum),
+                "AVG" => Some(AggregateFn::Avg),
+                "MIN" => Some(AggregateFn::Min),
+                "MAX" => Some(AggregateFn::Max),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(function) = function {
+            self.position += 1;
+            self.expect_symbol('(')?;
+            let column = if self.eat_symbol('*') {
+                None
+            } else {
+                Some(self.column_ref()?)
+            };
+            self.expect_symbol(')')?;
+            return Ok(SelectItem::Aggregate { function, column });
+        }
+        Ok(SelectItem::Column(self.column_ref()?))
+    }
+
+    fn column_ref(&mut self) -> Result<String, SqlError> {
+        let first = self.ident()?;
+        if self.eat_symbol('.') {
+            let second = self.ident()?;
+            return Ok(format!("{first}.{second}"));
+        }
+        Ok(first)
+    }
+
     fn parse_condition(&mut self) -> Result<Condition, SqlError> {
         let mut left = self.parse_and()?;
         while self.eat_keyword("OR") {
@@ -436,7 +792,7 @@ impl Parser {
     }
 
     fn parse_comparison(&mut self) -> Result<Condition, SqlError> {
-        let column = self.ident()?;
+        let column = self.column_ref()?;
         let op = match self.next_op()?.as_str() {
             "=" => Comparison::Eq,
             "!=" => Comparison::NotEq,
@@ -564,9 +920,20 @@ fn run(db: &mut MateoDB, statement: Statement) -> Result<QueryResult, SqlError> 
             table,
             projection,
             filter,
+            joins,
+            group_by,
             order_by,
             limit,
-        } => select(db, &table, &projection, filter.as_ref(), order_by, limit),
+        } => select(
+            db,
+            &table,
+            &projection,
+            filter.as_ref(),
+            &joins,
+            group_by.as_deref(),
+            order_by,
+            limit,
+        ),
         Statement::Update {
             table,
             assignments,
@@ -583,12 +950,89 @@ fn ensure_table(db: &MateoDB, table: &str) -> Result<(), SqlError> {
     Ok(())
 }
 
-fn create_table(db: &mut MateoDB, name: &str, columns: &[String]) -> Result<QueryResult, SqlError> {
+fn create_table(
+    db: &mut MateoDB,
+    name: &str,
+    columns: &[ColumnDef],
+) -> Result<QueryResult, SqlError> {
     if db.get(SCHEMA_COLLECTION, name).is_some() {
         return Err(SqlError::Execution(format!("table {name} already exists")));
     }
-    db.set(SCHEMA_COLLECTION, name, json!({ "columns": columns }))?;
+    let schema = Schema {
+        columns: columns.to_vec(),
+    };
+    db.set(SCHEMA_COLLECTION, name, schema.to_json())?;
     Ok(QueryResult::Ok)
+}
+
+fn load_schema(db: &MateoDB, table: &str) -> Result<Schema, SqlError> {
+    let value = db
+        .get(SCHEMA_COLLECTION, table)
+        .ok_or_else(|| SqlError::Execution(format!("table {table} does not exist")))?;
+    Ok(Schema::from_json(value))
+}
+
+fn validate_row(
+    db: &MateoDB,
+    table: &str,
+    schema: &Schema,
+    row: &Value,
+    ignore_key: Option<&str>,
+) -> Result<(), SqlError> {
+    for column in &schema.columns {
+        let value = row.get(&column.name);
+        if column.not_null && value.is_none_or(Value::is_null) {
+            return Err(SqlError::Execution(format!(
+                "NOT NULL constraint failed: {}.{}",
+                table, column.name
+            )));
+        }
+        let Some(value) = value else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        if !column.column_type.matches(value) {
+            return Err(SqlError::Execution(format!(
+                "type mismatch for {}.{}: expected {}",
+                table,
+                column.name,
+                column.column_type.as_str()
+            )));
+        }
+        if let Some(condition) = &column.check {
+            if !row_matches(row, condition) {
+                return Err(SqlError::Execution(format!(
+                    "CHECK constraint failed: {}.{}",
+                    table, column.name
+                )));
+            }
+        }
+        if (column.unique || column.primary_key)
+            && db.entries(table).iter().any(|(key, existing)| {
+                ignore_key != Some(*key) && existing.get(&column.name) == Some(value)
+            })
+        {
+            return Err(SqlError::Execution(format!(
+                "UNIQUE constraint failed: {}.{}",
+                table, column.name
+            )));
+        }
+        if let Some((referenced_table, referenced_column)) = &column.references {
+            let found = db
+                .entries(referenced_table)
+                .iter()
+                .any(|(_, existing)| existing.get(referenced_column) == Some(value));
+            if !found {
+                return Err(SqlError::Execution(format!(
+                    "FOREIGN KEY constraint failed: {}.{} references {}.{}",
+                    table, column.name, referenced_table, referenced_column
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn insert(
@@ -598,11 +1042,13 @@ fn insert(
     values: Vec<Value>,
 ) -> Result<QueryResult, SqlError> {
     ensure_table(db, table)?;
+    let schema = load_schema(db, table)?;
     let mut row = Map::new();
     for (column, value) in columns.into_iter().zip(values) {
         row.insert(column, value);
     }
     let row = Value::Object(row);
+    validate_row(db, table, &schema, &row, None)?;
     let key = match row.get("id") {
         Some(Value::String(id)) => id.clone(),
         Some(Value::Number(id)) => id.to_string(),
@@ -656,21 +1102,25 @@ fn plan(filter: Option<&Condition>, in_transaction: bool) -> Plan {
     Plan::Scan
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select(
     db: &mut MateoDB,
     table: &str,
     projection: &Projection,
     filter: Option<&Condition>,
+    joins: &[Join],
+    group_by: Option<&str>,
     order_by: Option<(String, bool)>,
     limit: Option<usize>,
 ) -> Result<QueryResult, SqlError> {
     ensure_table(db, table)?;
-    let mut rows: Vec<Value> = match plan(filter, db.in_transaction()) {
-        Plan::Index { column, op, value } => {
+
+    let base_rows: Vec<Value> = match plan(filter, db.in_transaction()) {
+        Plan::Index { column, op, value } if joins.is_empty() => {
             let keys: Vec<String> = {
                 let index = db.ensure_index(table, &column);
                 match op {
-                    Comparison::Eq => index.exact(&value),
+                    Comparison::Eq => index.exact(std::slice::from_ref(&value)),
                     Comparison::Lt => index.less_than(&value, false),
                     Comparison::LtEq => index.less_than(&value, true),
                     Comparison::Gt => index.greater_than(&value, false),
@@ -682,15 +1132,76 @@ fn select(
                 .filter_map(|key| db.get(table, key).cloned())
                 .collect()
         }
-        Plan::Scan => db
+        _ => db
             .entries(table)
             .into_iter()
             .map(|(_, value)| value.clone())
             .collect(),
     };
+
+    let mut rows: Vec<Value> = base_rows.iter().map(|row| qualify(table, row)).collect();
+
+    for join in joins {
+        ensure_table(db, &join.table)?;
+        let right_rows: Vec<Value> = db
+            .entries(&join.table)
+            .into_iter()
+            .map(|(_, value)| qualify(&join.table, value))
+            .collect();
+        let mut joined = Vec::new();
+        for left in &rows {
+            let mut matched = false;
+            for right in &right_rows {
+                let combined = merge_rows(left, right);
+                let left_value = column_value(&combined, &join.left);
+                let right_value = column_value(&combined, &join.right);
+                if let (Some(a), Some(b)) = (left_value, right_value) {
+                    if a == b {
+                        joined.push(combined);
+                        matched = true;
+                    }
+                }
+            }
+            if !matched && join.kind == JoinKind::Left {
+                joined.push(left.clone());
+            }
+        }
+        rows = joined;
+    }
+
     if let Some(condition) = filter {
         rows.retain(|row| row_matches(row, condition));
     }
+
+    let has_aggregate = match projection {
+        Projection::Items(items) => items
+            .iter()
+            .any(|item| matches!(item, SelectItem::Aggregate { .. })),
+        Projection::All => false,
+    };
+    let aggregated = group_by.is_some() || has_aggregate;
+
+    if let Some(group_column) = group_by {
+        let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
+        for row in rows {
+            let key = row
+                .get(group_column)
+                .map(Value::to_string)
+                .unwrap_or_else(|| "null".to_string());
+            if let Some((_, members)) = groups.iter_mut().find(|(existing, _)| *existing == key) {
+                members.push(row);
+            } else {
+                groups.push((key, vec![row]));
+            }
+        }
+        rows = groups
+            .into_iter()
+            .map(|(_, members)| aggregate_row(projection, &members))
+            .collect();
+    } else if has_aggregate {
+        rows = vec![aggregate_row(projection, &rows)];
+    }
+
     if let Some((column, ascending)) = order_by {
         rows.sort_by(|left, right| {
             let ordering = compare_values(
@@ -707,24 +1218,152 @@ fn select(
     if let Some(limit) = limit {
         rows.truncate(limit);
     }
-    let rows = rows
-        .iter()
-        .map(|row| project(row, projection))
-        .collect::<Vec<_>>();
+
+    let rows = if aggregated {
+        rows
+    } else {
+        rows.iter().map(|row| project(row, projection)).collect()
+    };
     Ok(QueryResult::Rows(rows))
+}
+
+fn qualify(table: &str, row: &Value) -> Value {
+    let mut out = Map::new();
+    if let Some(object) = row.as_object() {
+        for (key, value) in object {
+            out.insert(key.clone(), value.clone());
+            out.insert(format!("{table}.{key}"), value.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn merge_rows(left: &Value, right: &Value) -> Value {
+    let mut out = Map::new();
+    if let Some(object) = left.as_object() {
+        for (key, value) in object {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(object) = right.as_object() {
+        for (key, value) in object {
+            out.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn column_value<'a>(row: &'a Value, column: &str) -> Option<&'a Value> {
+    row.get(column)
 }
 
 fn project(row: &Value, projection: &Projection) -> Value {
     match projection {
         Projection::All => row.clone(),
-        Projection::Columns(columns) => {
+        Projection::Items(items) => {
             let mut out = Map::new();
-            for column in columns {
-                if let Some(value) = row.get(column) {
-                    out.insert(column.clone(), value.clone());
+            for item in items {
+                if let SelectItem::Column(column) = item {
+                    if let Some(value) = row.get(column) {
+                        out.insert(column.clone(), value.clone());
+                    }
                 }
             }
             Value::Object(out)
+        }
+    }
+}
+
+fn aggregate_row(projection: &Projection, rows: &[Value]) -> Value {
+    match projection {
+        Projection::All => rows.first().cloned().unwrap_or(Value::Null),
+        Projection::Items(items) => {
+            let mut out = Map::new();
+            for item in items {
+                match item {
+                    SelectItem::Column(column) => {
+                        if let Some(value) = rows.first().and_then(|row| row.get(column)) {
+                            out.insert(column.clone(), value.clone());
+                        }
+                    }
+                    SelectItem::Aggregate { function, column } => {
+                        out.insert(
+                            aggregate_name(*function, column.as_deref()),
+                            aggregate_value(*function, column.as_deref(), rows),
+                        );
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+    }
+}
+
+fn aggregate_name(function: AggregateFn, column: Option<&str>) -> String {
+    let name = match function {
+        AggregateFn::Count => "count",
+        AggregateFn::Sum => "sum",
+        AggregateFn::Avg => "avg",
+        AggregateFn::Min => "min",
+        AggregateFn::Max => "max",
+    };
+    format!("{name}({})", column.unwrap_or("*"))
+}
+
+fn aggregate_value(function: AggregateFn, column: Option<&str>, rows: &[Value]) -> Value {
+    match function {
+        AggregateFn::Count => {
+            let count = match column {
+                None => rows.len(),
+                Some(column) => rows
+                    .iter()
+                    .filter(|row| row.get(column).is_some_and(|value| !value.is_null()))
+                    .count(),
+            };
+            json!(count)
+        }
+        AggregateFn::Sum | AggregateFn::Avg => {
+            let numbers: Vec<f64> = rows
+                .iter()
+                .filter_map(|row| column.and_then(|name| row.get(name)))
+                .filter_map(Value::as_f64)
+                .collect();
+            let sum: f64 = numbers.iter().sum();
+            match function {
+                AggregateFn::Sum => number_value(sum),
+                _ if numbers.is_empty() => Value::Null,
+                _ => number_value(sum / numbers.len() as f64),
+            }
+        }
+        AggregateFn::Min | AggregateFn::Max => {
+            let mut best: Option<&Value> = None;
+            if let Some(column) = column {
+                for row in rows {
+                    let Some(value) = row.get(column) else {
+                        continue;
+                    };
+                    if value.is_null() {
+                        continue;
+                    }
+                    best = Some(match best {
+                        None => value,
+                        Some(current) => {
+                            let ordering = compare_values(value, current);
+                            let better = if function == AggregateFn::Min {
+                                ordering == Ordering::Less
+                            } else {
+                                ordering == Ordering::Greater
+                            };
+                            if better {
+                                value
+                            } else {
+                                current
+                            }
+                        }
+                    });
+                }
+            }
+            best.cloned().unwrap_or(Value::Null)
         }
     }
 }
@@ -736,6 +1375,7 @@ fn update(
     filter: Option<&Condition>,
 ) -> Result<QueryResult, SqlError> {
     ensure_table(db, table)?;
+    let schema = load_schema(db, table)?;
     let keys: Vec<String> = db
         .entries(table)
         .into_iter()
@@ -751,6 +1391,7 @@ fn update(
                 object.insert(column.clone(), value.clone());
             }
         }
+        validate_row(db, table, &schema, &row, Some(key))?;
         db.set(table, key, row)?;
     }
     Ok(QueryResult::Affected(keys.len()))
@@ -950,6 +1591,136 @@ mod tests {
             .unwrap();
         let second = db.execute("SELECT id FROM users WHERE age = 20").unwrap();
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn join_rows() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE users (id, name)").unwrap();
+        db.execute("CREATE TABLE orders (id, user_id, total)")
+            .unwrap();
+        db.execute("INSERT INTO users (id, name) VALUES ('1', 'Mateo')")
+            .unwrap();
+        db.execute("INSERT INTO users (id, name) VALUES ('2', 'Ada')")
+            .unwrap();
+        db.execute("INSERT INTO orders (id, user_id, total) VALUES ('10', '1', 50)")
+            .unwrap();
+        db.execute("INSERT INTO orders (id, user_id, total) VALUES ('11', '1', 20)")
+            .unwrap();
+
+        let result = db
+            .execute(
+                "SELECT users.name, orders.total FROM users JOIN orders ON users.id = orders.user_id ORDER BY orders.total",
+            )
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(
+                    rows[0],
+                    json!({ "users.name": "Mateo", "orders.total": 20 })
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let result = db
+            .execute(
+                "SELECT users.name FROM users LEFT JOIN orders ON users.id = orders.user_id WHERE users.name = 'Ada'",
+            )
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => assert_eq!(rows, vec![json!({ "users.name": "Ada" })]),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn group_by_aggregates() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE sales (id, region, amount)")
+            .unwrap();
+        for (id, region, amount) in [("1", "north", 10), ("2", "north", 5), ("3", "south", 7)] {
+            db.execute(&format!(
+                "INSERT INTO sales (id, region, amount) VALUES ('{id}', '{region}', {amount})"
+            ))
+            .unwrap();
+        }
+
+        let result = db
+            .execute(
+                "SELECT region, SUM(amount), COUNT(*) FROM sales GROUP BY region ORDER BY region",
+            )
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(
+                    rows[0],
+                    json!({ "region": "north", "sum(amount)": 15, "count(*)": 2 })
+                );
+                assert_eq!(
+                    rows[1],
+                    json!({ "region": "south", "sum(amount)": 7, "count(*)": 1 })
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let total = db
+            .execute("SELECT COUNT(*), AVG(amount) FROM sales")
+            .unwrap();
+        match total {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows[0], json!({ "count(*)": 3, "avg(amount)": 22.0 / 3.0 }));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn types_are_validated() {
+        let mut db = MateoDB::in_memory();
+        db.execute(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, age INTEGER NOT NULL, active BOOLEAN)",
+        )
+        .unwrap();
+        db.execute("INSERT INTO users (id, age, active) VALUES ('1', 20, true)")
+            .unwrap();
+        assert!(matches!(
+            db.execute("INSERT INTO users (id, age) VALUES ('2', 'old')"),
+            Err(SqlError::Execution(_))
+        ));
+        assert!(matches!(
+            db.execute("INSERT INTO users (id) VALUES ('3')"),
+            Err(SqlError::Execution(_))
+        ));
+        assert!(matches!(
+            db.execute("INSERT INTO users (id, age) VALUES ('1', 30)"),
+            Err(SqlError::Execution(_))
+        ));
+    }
+
+    #[test]
+    fn check_and_foreign_keys() {
+        let mut db = MateoDB::in_memory();
+        db.execute(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, balance INTEGER CHECK (balance >= 0))",
+        )
+        .unwrap();
+        db.execute("CREATE TABLE orders (id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id))")
+            .unwrap();
+        db.execute("INSERT INTO users (id, balance) VALUES ('1', 10)")
+            .unwrap();
+        db.execute("INSERT INTO orders (id, user_id) VALUES ('10', '1')")
+            .unwrap();
+        assert!(matches!(
+            db.execute("INSERT INTO users (id, balance) VALUES ('2', -5)"),
+            Err(SqlError::Execution(_))
+        ));
+        assert!(matches!(
+            db.execute("INSERT INTO orders (id, user_id) VALUES ('11', '999')"),
+            Err(SqlError::Execution(_))
+        ));
     }
 
     #[test]

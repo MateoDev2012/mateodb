@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -16,6 +16,7 @@ use crate::index::SecondaryIndex;
 
 const SNAPSHOT_FILE: &str = "snapshot.json";
 const WAL_FILE: &str = "wal.log";
+const WAL_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// A durable, JSON-document key-value store organised in collections.
 ///
@@ -155,6 +156,7 @@ impl MateoDB {
             .entry(collection.to_string())
             .or_default()
             .insert(key.to_string(), value);
+        self.maybe_checkpoint()?;
         Ok(())
     }
 
@@ -184,6 +186,7 @@ impl MateoDB {
         }
         self.append(&record)?;
         self.remove_from_memory(collection, key);
+        self.maybe_checkpoint()?;
         Ok(true)
     }
 
@@ -263,6 +266,7 @@ impl MateoDB {
                 }
             }
         }
+        self.maybe_checkpoint()?;
         Ok(())
     }
 
@@ -474,7 +478,7 @@ impl MateoDB {
             let mut index = SecondaryIndex::new();
             if let Some(rows) = self.collections.get(collection) {
                 for (key, row) in rows {
-                    index.insert(key.clone(), row, column);
+                    index.insert(key.clone(), row, &[column]);
                 }
             }
             self.indexes.insert(cache_key.clone(), index);
@@ -482,6 +486,17 @@ impl MateoDB {
         self.indexes
             .get(&cache_key)
             .expect("index was inserted above")
+    }
+
+    fn maybe_checkpoint(&mut self) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let size = fs::metadata(path.join(WAL_FILE)).map_or(0, |meta| meta.len());
+        if size >= WAL_CHECKPOINT_BYTES {
+            self.compact()?;
+        }
+        Ok(())
     }
 
     fn invalidate_indexes(&mut self, collection: &str) {
@@ -504,18 +519,20 @@ impl MateoDB {
             return Ok(());
         };
         let wal_path = path.join(WAL_FILE);
-        let file = File::open(&wal_path)?;
-        let reader = BufReader::new(file);
+        let contents = fs::read_to_string(&wal_path)?;
         // Records between tx_begin and tx_commit are applied atomically. An
         // unterminated transaction at the end of the log is discarded.
         let mut pending: Option<Vec<Value>> = None;
-        for (index, line) in reader.lines().enumerate() {
-            let line = line?;
+        for (index, raw) in contents.split_inclusive('\n').enumerate() {
+            let Some(line) = raw.strip_suffix('\n') else {
+                // A crash can leave a partial trailing record: ignore it.
+                break;
+            };
             if line.trim().is_empty() {
                 continue;
             }
             let record: Value =
-                serde_json::from_str(&line).map_err(|err| MateoDBError::Corrupt {
+                serde_json::from_str(line).map_err(|err| MateoDBError::Corrupt {
                     path: wal_path.clone(),
                     line: index + 1,
                     message: err.to_string(),
@@ -720,6 +737,49 @@ mod tests {
         db.begin().unwrap();
         assert!(matches!(db.compact(), Err(MateoDBError::TransactionOpen)));
         db.rollback().unwrap();
+    }
+
+    #[test]
+    fn automatic_checkpoint_keeps_the_wal_small() {
+        let dir = temp_dir("checkpoint");
+        let mut db = MateoDB::open(&dir).unwrap();
+        let big = "x".repeat(WAL_CHECKPOINT_BYTES as usize + 1);
+        db.set("c", "k", json!(big)).unwrap();
+        let wal_size = fs::metadata(dir.join(WAL_FILE)).unwrap().len();
+        assert!(
+            wal_size < 1024,
+            "wal should have been checkpointed, was {wal_size}"
+        );
+        drop(db);
+        let db = MateoDB::open(&dir).unwrap();
+        assert_eq!(
+            db.get("c", "k").and_then(Value::as_str).map(str::len),
+            Some(WAL_CHECKPOINT_BYTES as usize + 1)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_wal_is_reported() {
+        let dir = temp_dir("corrupt");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(WAL_FILE), "{\"op\":\"set\"}\nnot json\n").unwrap();
+        assert!(matches!(
+            MateoDB::open(&dir),
+            Err(MateoDBError::Corrupt { .. })
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_trailing_record_is_ignored() {
+        let dir = temp_dir("partial");
+        fs::create_dir_all(&dir).unwrap();
+        let wal = "{\"op\":\"set\",\"collection\":\"c\",\"key\":\"k\",\"value\":1}\n{\"op\":\"set\",\"collect";
+        fs::write(dir.join(WAL_FILE), wal).unwrap();
+        let db = MateoDB::open(&dir).unwrap();
+        assert_eq!(db.get("c", "k"), Some(&json!(1)));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

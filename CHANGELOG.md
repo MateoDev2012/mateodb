@@ -6,6 +6,28 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- Automatic WAL checkpoint once the log grows past 4 MiB.
+- Crash recovery: unterminated trailing WAL records are ignored, corrupt
+  records are reported with line numbers.
+- Composite B-tree indexes, index statistics and duplicate detection.
+- `INNER JOIN` and `LEFT JOIN` with equality predicates.
+- `GROUP BY` and `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`.
+- Typed columns (INTEGER, REAL, TEXT, BOOLEAN, JSON) and `PRIMARY KEY`,
+  `NOT NULL`, `UNIQUE`, `CHECK` and `REFERENCES` constraints.
+- `/metrics` endpoint with Prometheus counters.
+- `mateodb-cli` with `info`, `backup` and `restore`.
+- Official Python and JavaScript clients under `clients/`.
+
+### Changed
+
+- `Response` now carries its content type, so `/metrics` can return text.
+
+### Notes
+
+- Encryption at rest and TLS are not implemented yet.
+
+### Added
+
 - Per-session transactions over HTTP: `POST /v1/tx/begin`, `/v1/tx/commit`
   and `/v1/tx/rollback`, with the `X-Transaction-Id` header.
 - A transaction gate that keeps other sessions from observing uncommitted

@@ -25,6 +25,39 @@ use serde_json::{json, Value};
 use crate::error::Result;
 use crate::store::MateoDB;
 
+/// Counters exposed on the /metrics endpoint.
+#[derive(Debug, Default)]
+pub struct Metrics {
+    requests: AtomicUsize,
+    errors: AtomicUsize,
+    sql_queries: AtomicUsize,
+}
+
+impl Metrics {
+    fn record(&self, status: u16) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        if status >= 400 {
+            self.errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_sql(&self) {
+        self.sql_queries.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Renders the counters in Prometheus text format.
+    #[must_use]
+    pub fn render(&self, open_transactions: bool) -> String {
+        format!(
+            "# HELP mateodb_requests_total Total HTTP requests.\n             # TYPE mateodb_requests_total counter\n             mateodb_requests_total {}\n             # HELP mateodb_errors_total HTTP responses with status >= 400.\n             # TYPE mateodb_errors_total counter\n             mateodb_errors_total {}\n             # HELP mateodb_sql_queries_total SQL statements executed.\n             # TYPE mateodb_sql_queries_total counter\n             mateodb_sql_queries_total {}\n             # HELP mateodb_open_transactions Whether a transaction is open.\n             # TYPE mateodb_open_transactions gauge\n             mateodb_open_transactions {}\n",
+            self.requests.load(Ordering::Relaxed),
+            self.errors.load(Ordering::Relaxed),
+            self.sql_queries.load(Ordering::Relaxed),
+            u8::from(open_transactions),
+        )
+    }
+}
+
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 256;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -120,6 +153,7 @@ struct GateState {
 pub struct TransactionGate {
     state: Mutex<GateState>,
     changed: Condvar,
+    metrics: Metrics,
 }
 
 impl TransactionGate {
@@ -189,6 +223,12 @@ impl TransactionGate {
     fn owner(&self) -> Option<String> {
         self.lock().owner.clone()
     }
+
+    /// Returns the server-wide metrics counters.
+    #[must_use]
+    pub fn metrics(&self) -> &Metrics {
+        &self.metrics
+    }
 }
 
 /// A parsed HTTP request.
@@ -209,8 +249,10 @@ pub struct Request {
 pub struct Response {
     /// HTTP status code.
     pub status: u16,
-    /// JSON response body.
+    /// Response body.
     pub body: Vec<u8>,
+    /// MIME type of the body.
+    pub content_type: &'static str,
 }
 
 impl Response {
@@ -218,6 +260,15 @@ impl Response {
         Self {
             status,
             body: serde_json::to_vec(&value).unwrap_or_default(),
+            content_type: "application/json",
+        }
+    }
+
+    fn text(status: u16, body: String) -> Self {
+        Self {
+            status,
+            body: body.into_bytes(),
+            content_type: "text/plain; version=0.0.4",
         }
     }
 
@@ -266,6 +317,9 @@ pub fn handle_request(
 
     let response = match (method, segments.as_slice()) {
         ("GET", [health]) if health == "health" => Response::json(200, json!({ "status": "ok" })),
+        ("GET", [metrics]) if metrics == "metrics" => {
+            Response::text(200, gate.metrics().render(gate.owner().is_some()))
+        }
         ("GET", []) => Response::json(
             200,
             json!({ "name": "MateoDB", "version": env!("CARGO_PKG_VERSION") }),
@@ -307,6 +361,7 @@ pub fn handle_request(
             let Some(query) = payload.get("query").and_then(Value::as_str) else {
                 return Response::error(400, "missing query field");
             };
+            gate.metrics().record_sql();
             let mut db = engine.write().unwrap_or_else(|err| err.into_inner());
             match crate::sql::execute(&mut db, query) {
                 Ok(result) => Response::json(200, result.to_json()),
@@ -436,6 +491,7 @@ fn handle_connection(
         body,
     };
     let response = handle_request(engine, gate, token, &request);
+    gate.metrics().record(response.status);
     write_response(&mut writer, &response)
 }
 
@@ -452,9 +508,10 @@ fn write_response(stream: &mut TcpStream, response: &Response) -> Result<()> {
     };
     write!(
         stream,
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         response.status,
         reason,
+        response.content_type,
         response.body.len()
     )?;
     stream.write_all(&response.body)?;
