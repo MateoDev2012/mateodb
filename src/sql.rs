@@ -378,6 +378,55 @@ enum SelectItem {
         else_value: Option<Value>,
         alias: Option<String>,
     },
+    Function {
+        function: ScalarFn,
+        args: Vec<Argument>,
+        alias: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ScalarFn {
+    Lower,
+    Upper,
+    Length,
+    Coalesce,
+    NullIf,
+    Abs,
+    Round,
+}
+
+impl ScalarFn {
+    fn parse(word: &str) -> Option<Self> {
+        match word.to_ascii_uppercase().as_str() {
+            "LOWER" => Some(Self::Lower),
+            "UPPER" => Some(Self::Upper),
+            "LENGTH" => Some(Self::Length),
+            "COALESCE" => Some(Self::Coalesce),
+            "NULLIF" => Some(Self::NullIf),
+            "ABS" => Some(Self::Abs),
+            "ROUND" => Some(Self::Round),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Lower => "lower",
+            Self::Upper => "upper",
+            Self::Length => "length",
+            Self::Coalesce => "coalesce",
+            Self::NullIf => "nullif",
+            Self::Abs => "abs",
+            Self::Round => "round",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Argument {
+    Column(String),
+    Literal(Value),
 }
 
 type WindowSpec = (Option<String>, Option<(String, bool)>);
@@ -1293,6 +1342,23 @@ impl Parser {
             });
         }
         if let Some(Token::Word(word)) = self.peek() {
+            if let Some(function) = ScalarFn::parse(word) {
+                self.position += 1;
+                self.expect_symbol('(')?;
+                let mut args = vec![self.parse_argument()?];
+                while self.eat_symbol(',') {
+                    args.push(self.parse_argument()?);
+                }
+                self.expect_symbol(')')?;
+                let alias = self.parse_alias()?;
+                return Ok(SelectItem::Function {
+                    function,
+                    args,
+                    alias,
+                });
+            }
+        }
+        if let Some(Token::Word(word)) = self.peek() {
             let upper = word.to_ascii_uppercase();
             let aggregate = match upper.as_str() {
                 "COUNT" => Some(AggregateFn::Count),
@@ -1365,6 +1431,21 @@ impl Parser {
         let name = self.column_ref()?;
         let alias = self.parse_alias()?;
         Ok(SelectItem::Column { name, alias })
+    }
+
+    fn parse_argument(&mut self) -> Result<Argument, SqlError> {
+        match self.peek() {
+            Some(Token::Str(_)) | Some(Token::Number(_)) => Ok(Argument::Literal(self.literal()?)),
+            Some(Token::Word(word))
+                if matches!(
+                    word.to_ascii_uppercase().as_str(),
+                    "TRUE" | "FALSE" | "NULL"
+                ) =>
+            {
+                Ok(Argument::Literal(self.literal()?))
+            }
+            _ => Ok(Argument::Column(self.column_ref()?)),
+        }
     }
 
     fn parse_table_alias(&mut self) -> Result<Option<String>, SqlError> {
@@ -2795,10 +2876,82 @@ fn project(row: &Value, projection: &Projection) -> Value {
                             .unwrap_or(Value::Null);
                         out.insert(key, value);
                     }
+                    SelectItem::Function {
+                        function,
+                        args,
+                        alias,
+                    } => {
+                        let key = alias.clone().unwrap_or_else(|| {
+                            format!(
+                                "{}({})",
+                                function.as_str(),
+                                args.iter()
+                                    .map(|arg| match arg {
+                                        Argument::Column(column) => column.clone(),
+                                        Argument::Literal(value) => value.to_string(),
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        });
+                        out.insert(key, evaluate_function(*function, args, row));
+                    }
                     SelectItem::Aggregate { .. } => {}
                 }
             }
             Value::Object(out)
+        }
+    }
+}
+
+fn evaluate_function(function: ScalarFn, args: &[Argument], row: &Value) -> Value {
+    let values: Vec<Value> = args
+        .iter()
+        .map(|arg| match arg {
+            Argument::Column(column) => row.get(column).cloned().unwrap_or(Value::Null),
+            Argument::Literal(value) => value.clone(),
+        })
+        .collect();
+    let first = values.first().cloned().unwrap_or(Value::Null);
+    match function {
+        ScalarFn::Lower => first
+            .as_str()
+            .map(|text| json!(text.to_lowercase()))
+            .unwrap_or(Value::Null),
+        ScalarFn::Upper => first
+            .as_str()
+            .map(|text| json!(text.to_uppercase()))
+            .unwrap_or(Value::Null),
+        ScalarFn::Length => match &first {
+            Value::String(text) => json!(text.chars().count()),
+            Value::Array(items) => json!(items.len()),
+            _ => Value::Null,
+        },
+        ScalarFn::Coalesce => values
+            .into_iter()
+            .find(|value| !value.is_null())
+            .unwrap_or(Value::Null),
+        ScalarFn::NullIf => {
+            let second = values.get(1).cloned().unwrap_or(Value::Null);
+            if compare_values(&first, &second) == Ordering::Equal {
+                Value::Null
+            } else {
+                first
+            }
+        }
+        ScalarFn::Abs => first
+            .as_f64()
+            .map(|number| number_value(number.abs()))
+            .unwrap_or(Value::Null),
+        ScalarFn::Round => {
+            let digits = values.get(1).and_then(Value::as_i64).unwrap_or(0);
+            match first.as_f64() {
+                Some(number) => {
+                    let factor = 10f64.powi(digits as i32);
+                    number_value((number * factor).round() / factor)
+                }
+                None => Value::Null,
+            }
         }
     }
 }
@@ -2852,6 +3005,27 @@ fn aggregate_row(projection: &Projection, rows: &[Value]) -> Value {
                             .or_else(|| else_value.clone())
                             .unwrap_or(Value::Null);
                         out.insert(key, value);
+                    }
+                    SelectItem::Function {
+                        function,
+                        args,
+                        alias,
+                    } => {
+                        let key = alias.clone().unwrap_or_else(|| {
+                            format!(
+                                "{}({})",
+                                function.as_str(),
+                                args.iter()
+                                    .map(|arg| match arg {
+                                        Argument::Column(column) => column.clone(),
+                                        Argument::Literal(value) => value.to_string(),
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        });
+                        let first = rows.first().unwrap_or(&Value::Null);
+                        out.insert(key, evaluate_function(*function, args, first));
                     }
                     SelectItem::Window { .. } => {}
                 }
@@ -4130,6 +4304,33 @@ mod tests {
             .unwrap();
         match result {
             QueryResult::Rows(rows) => assert_eq!(rows[0], json!({ "adults": 2, "total": 3 })),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scalar_functions() {
+        let mut db = database();
+        let result = db
+            .execute("SELECT LOWER(name) AS lower, LENGTH(name) AS len, COALESCE(nickname, name) AS display FROM users WHERE id = '1'")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(
+                    rows[0],
+                    json!({ "lower": "mateo", "len": 5, "display": "Mateo" })
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let result = db
+            .execute("SELECT ABS(-5) AS a, ROUND(3.14159, 2) AS r, NULLIF(name, 'Mateo') AS n FROM users WHERE id = '1'")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows[0], json!({ "a": 5, "r": 3.14, "n": null }));
+            }
             other => panic!("unexpected result: {other:?}"),
         }
     }
