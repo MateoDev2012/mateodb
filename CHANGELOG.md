@@ -29,6 +29,10 @@ All notable changes to this project are documented in this file.
   numbers saturate instead of overflowing.
 - Deterministic corruption fuzzing and crash-recovery tests (torn checkpoint,
   double-applied records, missing snapshot files).
+- MVCC: keys keep version chains resolved by commit sequence, so starting a
+  transaction no longer deep-copies the whole database. Transactions commit
+  atomically at one sequence and obsolete versions are garbage collected
+  (VACUUM).
 
 - Savepoints: `MateoDB::savepoint`, `rollback_to_savepoint` and
   `release_savepoint`, plus SQL `BEGIN`, `COMMIT`, `ROLLBACK`,

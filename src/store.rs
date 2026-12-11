@@ -102,10 +102,19 @@ impl std::fmt::Debug for SecretKey {
     }
 }
 
+/// One version of a key. `value` is None for a deletion tombstone.
+#[derive(Debug, Clone)]
+struct Version {
+    seq: u64,
+    value: Option<Value>,
+}
+
 #[derive(Debug, Default)]
 pub struct MateoDB {
     path: Option<PathBuf>,
-    collections: HashMap<String, HashMap<String, Value>>,
+    collections: HashMap<String, HashMap<String, Vec<Version>>>,
+    /// Sequence assigned to the latest committed change.
+    commit_seq: u64,
     wal: Option<File>,
     wal_path: Option<PathBuf>,
     transaction: Option<ActiveTransaction>,
@@ -127,7 +136,8 @@ pub enum IsolationLevel {
 
 #[derive(Debug, Default)]
 struct ActiveTransaction {
-    snapshot: HashMap<String, HashMap<String, Value>>,
+    /// Commit sequence visible to the transaction (Snapshot isolation).
+    start_seq: u64,
     writes: HashMap<String, HashMap<String, Option<Value>>>,
     records: Vec<Value>,
     savepoints: Vec<Savepoint>,
@@ -269,7 +279,8 @@ impl MateoDB {
 
         let mut db = Self {
             path: Some(path),
-            collections,
+            collections: versioned(collections),
+            commit_seq: 0,
             wal: Some(wal),
             wal_path: Some(wal_path),
             transaction: None,
@@ -298,20 +309,48 @@ impl MateoDB {
             {
                 return entry.as_ref();
             }
-            return match transaction.level {
-                IsolationLevel::Snapshot => transaction
-                    .snapshot
-                    .get(collection)
-                    .and_then(|entries| entries.get(key)),
-                IsolationLevel::ReadCommitted => self
-                    .collections
-                    .get(collection)
-                    .and_then(|entries| entries.get(key)),
-            };
         }
+        self.value_at(collection, key, self.read_seq())
+    }
+
+    /// Sequence visible to the current reader: the transaction start for
+    /// Snapshot isolation, the latest commit otherwise.
+    fn read_seq(&self) -> u64 {
+        match &self.transaction {
+            Some(transaction) if transaction.level == IsolationLevel::Snapshot => {
+                transaction.start_seq
+            }
+            _ => self.commit_seq,
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.commit_seq = self.commit_seq.saturating_add(1);
+        self.commit_seq
+    }
+
+    fn value_at(&self, collection: &str, key: &str, seq: u64) -> Option<&Value> {
         self.collections
             .get(collection)
             .and_then(|entries| entries.get(key))
+            .and_then(|versions| visible_version(versions, seq))
+            .and_then(|version| version.value.as_ref())
+    }
+
+    fn push_version(&mut self, collection: &str, key: &str, value: Option<Value>, seq: u64) {
+        let prune = self.transaction.is_none();
+        let versions = self
+            .collections
+            .entry(collection.to_string())
+            .or_default()
+            .entry(key.to_string())
+            .or_default();
+        versions.push(Version { seq, value });
+        if prune {
+            // No reader can be older than the latest commit: keep only it.
+            let last = versions.len() - 1;
+            versions.drain(..last);
+        }
     }
 
     /// Inserts or replaces a value.
@@ -338,16 +377,10 @@ impl MateoDB {
             transaction.records.push(record);
             return Ok(());
         }
-        let previous = self
-            .collections
-            .get(collection)
-            .and_then(|entries| entries.get(key))
-            .cloned();
+        let previous = self.value_at(collection, key, self.commit_seq).cloned();
         self.append(&record)?;
-        self.collections
-            .entry(collection.to_string())
-            .or_default()
-            .insert(key.to_string(), value.clone());
+        let seq = self.next_seq();
+        self.push_version(collection, key, Some(value.clone()), seq);
         self.update_indexes(collection, key, previous.as_ref(), Some(&value));
         self.maybe_checkpoint()?;
         Ok(())
@@ -378,7 +411,8 @@ impl MateoDB {
             return Ok(true);
         }
         self.append(&record)?;
-        self.remove_from_memory(collection, key);
+        let seq = self.next_seq();
+        self.push_version(collection, key, None, seq);
         self.update_indexes(collection, key, Some(&previous), None);
         self.maybe_checkpoint()?;
         Ok(true)
@@ -402,12 +436,12 @@ impl MateoDB {
         if self.transaction.is_some() {
             return Err(MateoDBError::TransactionAlreadyActive);
         }
-        let snapshot = match level {
-            IsolationLevel::Snapshot => self.collections.clone(),
-            IsolationLevel::ReadCommitted => HashMap::new(),
+        let start_seq = match level {
+            IsolationLevel::Snapshot => self.commit_seq,
+            IsolationLevel::ReadCommitted => 0,
         };
         self.transaction = Some(ActiveTransaction {
-            snapshot,
+            start_seq,
             level,
             ..ActiveTransaction::default()
         });
@@ -429,14 +463,8 @@ impl MateoDB {
         if transaction.level == IsolationLevel::Snapshot {
             for (collection, entries) in &transaction.writes {
                 for key in entries.keys() {
-                    let current = self
-                        .collections
-                        .get(collection)
-                        .and_then(|map| map.get(key));
-                    let expected = transaction
-                        .snapshot
-                        .get(collection)
-                        .and_then(|map| map.get(key));
+                    let current = self.value_at(collection, key, self.commit_seq);
+                    let expected = self.value_at(collection, key, transaction.start_seq);
                     if current != expected {
                         return Err(MateoDBError::Conflict {
                             collection: collection.clone(),
@@ -462,28 +490,24 @@ impl MateoDB {
             wal.sync_data()?;
         }
 
+        let seq = self.commit_seq.saturating_add(1);
         for (collection, entries) in transaction.writes {
             for (key, value) in entries {
-                let previous = self
-                    .collections
-                    .get(&collection)
-                    .and_then(|map| map.get(&key))
-                    .cloned();
+                let previous = self.value_at(&collection, &key, self.commit_seq).cloned();
                 match value {
                     Some(value) => {
-                        self.collections
-                            .entry(collection.clone())
-                            .or_default()
-                            .insert(key.clone(), value.clone());
+                        self.push_version(&collection, &key, Some(value.clone()), seq);
                         self.update_indexes(&collection, &key, previous.as_ref(), Some(&value));
                     }
                     None => {
-                        self.remove_from_memory(&collection, &key);
+                        self.push_version(&collection, &key, None, seq);
                         self.update_indexes(&collection, &key, previous.as_ref(), None);
                     }
                 }
             }
         }
+        self.commit_seq = seq;
+        self.vacuum_versions();
         self.maybe_checkpoint()?;
         Ok(())
     }
@@ -497,6 +521,7 @@ impl MateoDB {
         if self.transaction.take().is_none() {
             return Err(MateoDBError::NoActiveTransaction);
         }
+        self.vacuum_versions();
         Ok(())
     }
 
@@ -568,14 +593,70 @@ impl MateoDB {
         Ok(())
     }
 
-    fn visible_base(&self, collection: &str) -> Option<&HashMap<String, Value>> {
-        match &self.transaction {
-            Some(transaction) => match transaction.level {
-                IsolationLevel::Snapshot => transaction.snapshot.get(collection),
-                IsolationLevel::ReadCommitted => self.collections.get(collection),
-            },
-            None => self.collections.get(collection),
+    /// Entries of a collection visible to the current reader, without the
+    /// transaction's own buffered writes.
+    fn visible_base(&self, collection: &str) -> Vec<(&str, &Value)> {
+        let seq = self.read_seq();
+        self.collections
+            .get(collection)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|(key, versions)| {
+                        visible_version(versions, seq)
+                            .and_then(|version| version.value.as_ref())
+                            .map(|value| (key.as_str(), value))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Drops versions that no reader can need anymore (VACUUM).
+    ///
+    /// The sequence visible to the oldest reader is kept, together with every
+    /// newer version; older history is discarded. Without an active Snapshot
+    /// transaction only the latest version of each key survives.
+    fn vacuum_versions(&mut self) {
+        let oldest = match &self.transaction {
+            Some(transaction) if transaction.level == IsolationLevel::Snapshot => {
+                transaction.start_seq
+            }
+            _ => self.commit_seq,
+        };
+        for entries in self.collections.values_mut() {
+            entries.retain(|_, versions| {
+                if let Some(index) = versions.iter().rposition(|version| version.seq <= oldest) {
+                    versions.drain(..index);
+                }
+                while versions.len() > 1 && versions[0].value.is_none() {
+                    versions.remove(0);
+                }
+                versions
+                    .last()
+                    .is_some_and(|version| version.value.is_some())
+            });
         }
+        self.collections.retain(|_, entries| !entries.is_empty());
+    }
+
+    /// Latest committed value of every key, as stored in snapshots.
+    fn latest_collections(&self) -> Collections {
+        self.collections
+            .iter()
+            .filter_map(|(collection, entries)| {
+                let entries: HashMap<String, Value> = entries
+                    .iter()
+                    .filter_map(|(key, versions)| {
+                        versions
+                            .last()
+                            .and_then(|version| version.value.clone())
+                            .map(|value| (key.clone(), value))
+                    })
+                    .collect();
+                (!entries.is_empty()).then(|| (collection.clone(), entries))
+            })
+            .collect()
     }
 
     /// Returns the sorted keys of a collection, including transaction writes.
@@ -583,8 +664,9 @@ impl MateoDB {
     pub fn keys(&self, collection: &str) -> Vec<String> {
         let mut merged: HashSet<String> = self
             .visible_base(collection)
-            .map(|entries| entries.keys().cloned().collect())
-            .unwrap_or_default();
+            .into_iter()
+            .map(|(key, _)| key.to_string())
+            .collect();
         if let Some(writes) = self
             .transaction
             .as_ref()
@@ -606,12 +688,7 @@ impl MateoDB {
     /// Returns the sorted entries of a collection, including transaction writes.
     #[must_use]
     pub fn entries(&self, collection: &str) -> Vec<(&str, &Value)> {
-        let mut merged: HashMap<&str, &Value> = HashMap::new();
-        if let Some(base) = self.visible_base(collection) {
-            for (key, value) in base {
-                merged.insert(key.as_str(), value);
-            }
-        }
+        let mut merged: HashMap<&str, &Value> = self.visible_base(collection).into_iter().collect();
         if let Some(writes) = self
             .transaction
             .as_ref()
@@ -638,8 +715,9 @@ impl MateoDB {
     pub fn len(&self, collection: &str) -> usize {
         let mut visible: HashSet<&str> = self
             .visible_base(collection)
-            .map(|entries| entries.keys().map(String::as_str).collect())
-            .unwrap_or_default();
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
         if let Some(writes) = self
             .transaction
             .as_ref()
@@ -665,12 +743,12 @@ impl MateoDB {
     /// Returns the sorted names of every non-empty collection.
     #[must_use]
     pub fn collections(&self) -> Vec<String> {
-        let mut merged: HashSet<String> = match &self.transaction {
-            Some(transaction) if transaction.level == IsolationLevel::Snapshot => {
-                transaction.snapshot.keys().cloned().collect()
-            }
-            _ => self.collections.keys().cloned().collect(),
-        };
+        let mut merged: HashSet<String> = self
+            .collections
+            .keys()
+            .filter(|collection| !self.visible_base(collection).is_empty())
+            .cloned()
+            .collect();
         if let Some(transaction) = &self.transaction {
             for collection in transaction.writes.keys() {
                 if self.len(collection) > 0 {
@@ -748,6 +826,7 @@ impl MateoDB {
             return Ok(());
         };
 
+        self.vacuum_versions();
         let previous = read_manifest(&path)?;
         let seq = previous
             .as_ref()
@@ -759,7 +838,7 @@ impl MateoDB {
             self.key,
             &json!({
                 "format": SNAPSHOT_FORMAT_VERSION,
-                "collections": self.collections,
+                "collections": self.latest_collections(),
                 "indexes": indexes_to_value(&self.indexes),
             }),
         )?;
@@ -860,8 +939,10 @@ impl MateoDB {
             let mut index = SecondaryIndex::new();
             if let Some(rows) = self.collections.get(collection) {
                 let refs: Vec<&str> = columns.iter().map(String::as_str).collect();
-                for (key, row) in rows {
-                    index.insert(key.clone(), row, &refs);
+                for (key, versions) in rows {
+                    if let Some(row) = versions.last().and_then(|version| version.value.as_ref()) {
+                        index.insert(key.clone(), row, &refs);
+                    }
                 }
             }
             self.indexes
@@ -996,40 +1077,19 @@ impl MateoDB {
         match op {
             "set" => {
                 if let Some(value) = record.get("value") {
-                    let previous = self
-                        .collections
-                        .get(collection)
-                        .and_then(|entries| entries.get(key))
-                        .cloned();
-                    self.collections
-                        .entry(collection.to_string())
-                        .or_default()
-                        .insert(key.to_string(), value.clone());
+                    let previous = self.value_at(collection, key, self.commit_seq).cloned();
+                    let seq = self.next_seq();
+                    self.push_version(collection, key, Some(value.clone()), seq);
                     self.update_indexes(collection, key, previous.as_ref(), Some(value));
                 }
             }
             "delete" => {
-                let previous = self
-                    .collections
-                    .get(collection)
-                    .and_then(|entries| entries.get(key))
-                    .cloned();
-                self.remove_from_memory(collection, key);
+                let previous = self.value_at(collection, key, self.commit_seq).cloned();
+                let seq = self.next_seq();
+                self.push_version(collection, key, None, seq);
                 self.update_indexes(collection, key, previous.as_ref(), None);
             }
             _ => {}
-        }
-    }
-
-    fn remove_from_memory(&mut self, collection: &str, key: &str) {
-        let empty = if let Some(entries) = self.collections.get_mut(collection) {
-            entries.remove(key);
-            entries.is_empty()
-        } else {
-            false
-        };
-        if empty {
-            self.collections.remove(collection);
         }
     }
 }
@@ -1315,6 +1375,34 @@ fn hex_digit(byte: u8) -> Option<u8> {
 
 type IndexCache = HashMap<(String, String), CachedIndex>;
 type Collections = HashMap<String, HashMap<String, Value>>;
+type VersionedCollections = HashMap<String, HashMap<String, Vec<Version>>>;
+
+/// Newest version visible at the given sequence.
+fn visible_version(versions: &[Version], seq: u64) -> Option<&Version> {
+    versions.iter().rev().find(|version| version.seq <= seq)
+}
+
+/// Turns plain snapshot values into single-version chains.
+fn versioned(collections: Collections) -> VersionedCollections {
+    collections
+        .into_iter()
+        .map(|(collection, entries)| {
+            let entries = entries
+                .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key,
+                        vec![Version {
+                            seq: 0,
+                            value: Some(value),
+                        }],
+                    )
+                })
+                .collect();
+            (collection, entries)
+        })
+        .collect()
+}
 
 fn parse_snapshot(value: Value) -> Result<(Collections, IndexCache)> {
     let format = value.get("format").and_then(Value::as_u64).unwrap_or(1);
@@ -1571,6 +1659,20 @@ mod tests {
         db.commit().unwrap();
     }
 
+    fn inject_committed_version(db: &mut MateoDB, collection: &str, key: &str, value: Value) {
+        let seq = db.commit_seq + 1;
+        db.collections
+            .entry(collection.to_string())
+            .or_default()
+            .entry(key.to_string())
+            .or_default()
+            .push(Version {
+                seq,
+                value: Some(value),
+            });
+        db.commit_seq = seq;
+    }
+
     #[test]
     fn commit_detects_write_conflict() {
         let mut db = MateoDB::in_memory();
@@ -1578,10 +1680,7 @@ mod tests {
         db.begin().unwrap();
         db.set("c", "k", json!(2)).unwrap();
         // Simulate a concurrent writer modifying the committed state.
-        db.collections
-            .entry("c".to_string())
-            .or_default()
-            .insert("k".to_string(), json!(99));
+        inject_committed_version(&mut db, "c", "k", json!(99));
         assert!(matches!(db.commit(), Err(MateoDBError::Conflict { .. })));
         db.rollback().unwrap();
         assert_eq!(db.get("c", "k"), Some(&json!(99)));
@@ -2017,20 +2116,41 @@ mod tests {
         db.set("c", "k", json!(1)).unwrap();
 
         db.begin_with(IsolationLevel::ReadCommitted).unwrap();
-        db.collections
-            .entry("c".to_string())
-            .or_default()
-            .insert("k".to_string(), json!(2));
+        inject_committed_version(&mut db, "c", "k", json!(2));
         assert_eq!(db.get("c", "k"), Some(&json!(2)));
         db.rollback().unwrap();
 
         db.begin().unwrap();
-        db.collections
-            .entry("c".to_string())
-            .or_default()
-            .insert("k".to_string(), json!(3));
+        inject_committed_version(&mut db, "c", "k", json!(3));
         assert_eq!(db.get("c", "k"), Some(&json!(2)));
         db.rollback().unwrap();
+    }
+
+    #[test]
+    fn snapshot_reads_old_versions_without_copying() {
+        let mut db = MateoDB::in_memory();
+        db.set("c", "k", json!(1)).unwrap();
+        db.begin().unwrap();
+        db.set("c", "k", json!(2)).unwrap();
+        inject_committed_version(&mut db, "c", "k", json!(3));
+        // Own write wins, then the version visible at begin.
+        assert_eq!(db.get("c", "k"), Some(&json!(2)));
+        db.rollback().unwrap();
+        assert_eq!(db.get("c", "k"), Some(&json!(3)));
+        assert_eq!(db.collections["c"]["k"].len(), 1);
+    }
+
+    #[test]
+    fn vacuum_keeps_versions_needed_by_open_transactions() {
+        let mut db = MateoDB::in_memory();
+        db.set("c", "k", json!(1)).unwrap();
+        db.begin().unwrap();
+        inject_committed_version(&mut db, "c", "k", json!(2));
+        assert_eq!(db.get("c", "k"), Some(&json!(1)));
+        assert_eq!(db.collections["c"]["k"].len(), 2);
+        db.rollback().unwrap();
+        assert_eq!(db.collections["c"]["k"].len(), 1);
+        assert_eq!(db.get("c", "k"), Some(&json!(2)));
     }
 
     #[test]
