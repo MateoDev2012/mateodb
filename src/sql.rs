@@ -334,6 +334,8 @@ enum Statement {
         value: Option<Value>,
     },
     ShowTables,
+    ShowIndexes,
+    ShowViews,
     Describe {
         table: String,
     },
@@ -950,8 +952,15 @@ impl Parser {
                 }
             }
             "SHOW" => {
-                self.expect_keyword("TABLES")?;
-                Statement::ShowTables
+                if self.eat_keyword("TABLES") {
+                    Statement::ShowTables
+                } else if self.eat_keyword("INDEXES") {
+                    Statement::ShowIndexes
+                } else if self.eat_keyword("VIEWS") {
+                    Statement::ShowViews
+                } else {
+                    return Err(self.error("expected TABLES, INDEXES or VIEWS after SHOW"));
+                }
             }
             "DESCRIBE" | "DESC" => Statement::Describe {
                 table: self.ident()?,
@@ -2383,6 +2392,31 @@ fn show_tables(db: &MateoDB) -> Result<QueryResult, SqlError> {
     Ok(QueryResult::Rows(rows))
 }
 
+fn show_indexes(db: &MateoDB) -> Result<QueryResult, SqlError> {
+    let rows: Vec<Value> = db
+        .entries(INDEX_COLLECTION)
+        .into_iter()
+        .map(|(name, value)| {
+            json!({
+                "index": name,
+                "table": value.get("table").cloned().unwrap_or(Value::Null),
+                "columns": value.get("columns").cloned().unwrap_or(Value::Null),
+                "unique": value.get("unique").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect();
+    Ok(QueryResult::Rows(rows))
+}
+
+fn show_views(db: &MateoDB) -> Result<QueryResult, SqlError> {
+    let rows: Vec<Value> = db
+        .entries(VIEW_COLLECTION)
+        .into_iter()
+        .map(|(name, sql)| json!({ "view": name, "sql": sql }))
+        .collect();
+    Ok(QueryResult::Rows(rows))
+}
+
 fn describe(db: &MateoDB, table: &str) -> Result<QueryResult, SqlError> {
     let schema = load_schema(db, table)?;
     let rows: Vec<Value> = schema
@@ -2701,6 +2735,8 @@ fn run_with(
             Ok(QueryResult::Affected(affected))
         }
         Statement::ShowTables => show_tables(db),
+        Statement::ShowIndexes => show_indexes(db),
+        Statement::ShowViews => show_views(db),
         Statement::Describe { table } => describe(db, &table),
         Statement::Truncate { table } => truncate(db, &table),
         Statement::Vacuum => {
@@ -5111,6 +5147,24 @@ mod tests {
         let db = MateoDB::open(&dir).unwrap();
         assert_eq!(db.len("t"), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn show_indexes_and_views() {
+        let mut db = database();
+        db.execute("CREATE VIEW adults AS SELECT id FROM users WHERE age >= 18")
+            .unwrap();
+        match db.execute("SHOW INDEXES").unwrap() {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["index"], json!("idx_age"));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+        match db.execute("SHOW VIEWS").unwrap() {
+            QueryResult::Rows(rows) => assert_eq!(rows[0]["view"], json!("adults")),
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     #[test]

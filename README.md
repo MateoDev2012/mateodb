@@ -176,7 +176,7 @@ Views: `CREATE VIEW name AS SELECT ...`, usable in `FROM`/`JOIN`, and `DROP VIEW
 Column aliases with `AS` (`SELECT name AS username, SUM(amount) AS total`).
 
 `VACUUM` to checkpoint the store, and DDL/indexes with `IF [NOT] EXISTS`, `ALTER TABLE ... DROP/RENAME COLUMN`,
-`SHOW TABLES`, `DESCRIBE table`): `DROP TABLE`, `ALTER TABLE ... ADD COLUMN`, `TRUNCATE`,
+`SHOW TABLES/INDEXES/VIEWS`, `DESCRIBE table`): `DROP TABLE`, `ALTER TABLE ... ADD COLUMN`, `TRUNCATE`,
 `CREATE [UNIQUE] INDEX name ON table (column, ...)`, `DROP INDEX` and
 `EXPLAIN <statement>` to see the chosen plan.
 
