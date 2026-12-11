@@ -426,6 +426,26 @@ fn condition_to_json(condition: &Condition) -> Value {
             "op": op.as_str(),
             "value": value,
         }),
+        Condition::In {
+            column,
+            values,
+            negated,
+        } => json!({
+            "kind": "in",
+            "column": column,
+            "values": values,
+            "negated": negated,
+        }),
+        Condition::Like {
+            column,
+            pattern,
+            negated,
+        } => json!({
+            "kind": "like",
+            "column": column,
+            "pattern": pattern,
+            "negated": negated,
+        }),
         Condition::And(left, right) => json!({
             "kind": "and",
             "left": condition_to_json(left),
@@ -446,6 +466,22 @@ fn condition_from_json(value: &Value) -> Option<Condition> {
             op: Comparison::from_str(value.get("op")?.as_str()?)?,
             value: value.get("value")?.clone(),
         }),
+        "in" => Some(Condition::In {
+            column: value.get("column")?.as_str()?.to_string(),
+            values: value.get("values")?.as_array()?.clone(),
+            negated: value
+                .get("negated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }),
+        "like" => Some(Condition::Like {
+            column: value.get("column")?.as_str()?.to_string(),
+            pattern: value.get("pattern")?.as_str()?.to_string(),
+            negated: value
+                .get("negated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }),
         "and" => Some(Condition::And(
             Box::new(condition_from_json(value.get("left")?)?),
             Box::new(condition_from_json(value.get("right")?)?),
@@ -464,6 +500,16 @@ enum Condition {
         column: String,
         op: Comparison,
         value: Value,
+    },
+    In {
+        column: String,
+        values: Vec<Value>,
+        negated: bool,
+    },
+    Like {
+        column: String,
+        pattern: String,
+        negated: bool,
     },
     And(Box<Condition>, Box<Condition>),
     Or(Box<Condition>, Box<Condition>),
@@ -869,6 +915,34 @@ impl Parser {
 
     fn parse_comparison(&mut self) -> Result<Condition, SqlError> {
         let column = self.column_ref()?;
+        let negated = self.eat_keyword("NOT");
+        if self.eat_keyword("IN") {
+            self.expect_symbol('(')?;
+            let mut values = vec![self.literal()?];
+            while self.eat_symbol(',') {
+                values.push(self.literal()?);
+            }
+            self.expect_symbol(')')?;
+            return Ok(Condition::In {
+                column,
+                values,
+                negated,
+            });
+        }
+        if self.eat_keyword("LIKE") {
+            let pattern = match self.literal()? {
+                Value::String(pattern) => pattern,
+                _ => return Err(self.error("LIKE needs a string pattern")),
+            };
+            return Ok(Condition::Like {
+                column,
+                pattern,
+                negated,
+            });
+        }
+        if negated {
+            return Err(self.error("expected IN or LIKE after NOT"));
+        }
         let op = match self.next_op()?.as_str() {
             "=" => Comparison::Eq,
             "!=" => Comparison::NotEq,
@@ -1538,9 +1612,59 @@ fn row_matches(row: &Value, condition: &Condition) -> bool {
                 Comparison::GtEq => ordering != Ordering::Less,
             }
         }
+        Condition::In {
+            column,
+            values,
+            negated,
+        } => {
+            let Some(actual) = row.get(column) else {
+                return false;
+            };
+            let found = values
+                .iter()
+                .any(|value| compare_values(actual, value) == Ordering::Equal);
+            found != *negated
+        }
+        Condition::Like {
+            column,
+            pattern,
+            negated,
+        } => {
+            let Some(Value::String(text)) = row.get(column) else {
+                return false;
+            };
+            like_matches(text, pattern) != *negated
+        }
         Condition::And(left, right) => row_matches(row, left) && row_matches(row, right),
         Condition::Or(left, right) => row_matches(row, left) || row_matches(row, right),
     }
+}
+
+fn like_matches(text: &str, pattern: &str) -> bool {
+    let text: Vec<char> = text.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
+    let (mut t, mut p) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '_' || pattern[p] == text[t]) {
+            t += 1;
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == '%' {
+            star = Some(p);
+            mark = t;
+            p += 1;
+        } else if let Some(star_index) = star {
+            p = star_index + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '%' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
 fn compare_values(left: &Value, right: &Value) -> Ordering {
@@ -1876,6 +2000,36 @@ mod tests {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0], json!({ "region": "north", "sum(amount)": 15 }));
             }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn like_and_in_conditions() {
+        let mut db = database();
+        let result = db
+            .execute("SELECT id FROM users WHERE name LIKE 'M%' ORDER BY id")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => assert_eq!(rows, vec![json!({ "id": "1" })]),
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let result = db
+            .execute("SELECT id FROM users WHERE id IN ('2', '3') ORDER BY id")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows, vec![json!({ "id": "2" }), json!({ "id": "3" })]);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let result = db
+            .execute("SELECT id FROM users WHERE name NOT LIKE '%a%' ORDER BY id")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => assert_eq!(rows, vec![json!({ "id": "3" })]),
             other => panic!("unexpected result: {other:?}"),
         }
     }
