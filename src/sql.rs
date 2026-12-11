@@ -246,7 +246,7 @@ enum Statement {
         group_by: Vec<String>,
         having: Option<Condition>,
         distinct: bool,
-        order_by: Option<(String, bool)>,
+        order_by: Vec<(String, bool)>,
         limit: Option<usize>,
         offset: Option<usize>,
     },
@@ -299,6 +299,14 @@ enum Statement {
         left: Box<Statement>,
         op: SetOp,
         right: Box<Statement>,
+    },
+    CreateTableAs {
+        name: String,
+        query: Box<Statement>,
+    },
+    AlterTableRename {
+        table: String,
+        to: String,
     },
     With {
         ctes: Vec<(String, Statement)>,
@@ -826,6 +834,14 @@ impl Parser {
         self.expect_keyword("TABLE")?;
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.ident()?;
+        if self.eat_keyword("AS") {
+            self.expect_keyword("SELECT")?;
+            let query = self.parse_query()?;
+            return Ok(Statement::CreateTableAs {
+                name,
+                query: Box::new(query),
+            });
+        }
         self.expect_symbol('(')?;
         let mut columns = vec![self.parse_column_def()?];
         while self.eat_symbol(',') {
@@ -919,6 +935,12 @@ impl Parser {
             });
         }
         if self.eat_keyword("RENAME") {
+            if self.eat_keyword("TO") {
+                return Ok(Statement::AlterTableRename {
+                    table,
+                    to: self.ident()?,
+                });
+            }
             self.eat_keyword("COLUMN");
             let from = self.ident()?;
             self.expect_keyword("TO")?;
@@ -1102,19 +1124,23 @@ impl Parser {
         } else {
             None
         };
-        let order_by = if self.eat_keyword("ORDER") {
+        let mut order_by = Vec::new();
+        if self.eat_keyword("ORDER") {
             self.expect_keyword("BY")?;
-            let column = self.column_ref()?;
-            let ascending = if self.eat_keyword("DESC") {
-                false
-            } else {
-                self.eat_keyword("ASC");
-                true
-            };
-            Some((column, ascending))
-        } else {
-            None
-        };
+            loop {
+                let column = self.column_ref()?;
+                let ascending = if self.eat_keyword("DESC") {
+                    false
+                } else {
+                    self.eat_keyword("ASC");
+                    true
+                };
+                order_by.push((column, ascending));
+                if !self.eat_symbol(',') {
+                    break;
+                }
+            }
+        }
         let limit = if self.eat_keyword("LIMIT") {
             Some(self.unsigned_number()?)
         } else {
@@ -1761,6 +1787,30 @@ fn rename_column(
     Ok(QueryResult::Ok)
 }
 
+fn rename_table(db: &mut MateoDB, table: &str, to: &str) -> Result<QueryResult, SqlError> {
+    let schema = load_schema(db, table)?;
+    if db.get(SCHEMA_COLLECTION, to).is_some() {
+        return Err(SqlError::Execution(format!("table {to} already exists")));
+    }
+    for key in db.keys(table) {
+        if let Some(row) = db.get(table, &key).cloned() {
+            db.set(to, &key, row)?;
+            db.delete(table, &key)?;
+        }
+    }
+    db.set(SCHEMA_COLLECTION, to, schema.to_json())?;
+    db.delete(SCHEMA_COLLECTION, table)?;
+    let indexes = indexes_for_table(db, table);
+    for (name, columns, unique) in indexes {
+        db.set(
+            INDEX_COLLECTION,
+            &name,
+            json!({ "table": to, "columns": columns, "unique": unique }),
+        )?;
+    }
+    Ok(QueryResult::Ok)
+}
+
 fn show_tables(db: &MateoDB) -> Result<QueryResult, SqlError> {
     let mut rows: Vec<Value> = db
         .entries(SCHEMA_COLLECTION)
@@ -1991,7 +2041,7 @@ fn run_with(
             &group_by,
             having.as_ref(),
             distinct,
-            order_by,
+            &order_by,
             limit,
             offset,
             ctes,
@@ -2017,6 +2067,51 @@ fn run_with(
         Statement::AlterTableDropColumn { table, column } => drop_column(db, &table, &column),
         Statement::AlterTableRenameColumn { table, from, to } => {
             rename_column(db, &table, &from, &to)
+        }
+        Statement::AlterTableRename { table, to } => rename_table(db, &table, &to),
+        Statement::CreateTableAs { name, query } => {
+            if db.get(SCHEMA_COLLECTION, &name).is_some() {
+                return Err(SqlError::Execution(format!("table {name} already exists")));
+            }
+            let result = run_with(db, *query, ctes)?;
+            let rows = match result {
+                QueryResult::Rows(rows) => rows,
+                _ => {
+                    return Err(SqlError::Execution(
+                        "CREATE TABLE AS requires a SELECT".to_string(),
+                    ))
+                }
+            };
+            let columns: Vec<ColumnDef> = rows
+                .first()
+                .and_then(Value::as_object)
+                .map(|object| {
+                    object
+                        .keys()
+                        .map(|column| ColumnDef {
+                            name: column.clone(),
+                            column_type: ColumnType::Json,
+                            primary_key: false,
+                            not_null: false,
+                            unique: false,
+                            check: None,
+                            references: None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            db.set(SCHEMA_COLLECTION, &name, Schema { columns }.to_json())?;
+            let mut affected = 0;
+            for row in rows {
+                let (columns, values): (Vec<String>, Vec<Value>) = match row {
+                    Value::Object(object) => object.into_iter().unzip(),
+                    _ => continue,
+                };
+                if let QueryResult::Affected(count) = insert(db, &name, columns, values, None)? {
+                    affected += count;
+                }
+            }
+            Ok(QueryResult::Affected(affected))
         }
         Statement::ShowTables => show_tables(db),
         Statement::Describe { table } => describe(db, &table),
@@ -2285,7 +2380,7 @@ fn select(
     group_by: &[String],
     having: Option<&Condition>,
     distinct: bool,
-    order_by: Option<(String, bool)>,
+    order_by: &[(String, bool)],
     limit: Option<usize>,
     offset: Option<usize>,
     ctes: &HashMap<String, Vec<Value>>,
@@ -2427,17 +2522,23 @@ fn select(
 
     apply_windows(&mut rows, projection);
 
-    if let Some((column, ascending)) = order_by {
+    if !order_by.is_empty() {
         rows.sort_by(|left, right| {
-            let ordering = compare_values(
-                left.get(&column).unwrap_or(&Value::Null),
-                right.get(&column).unwrap_or(&Value::Null),
-            );
-            if ascending {
-                ordering
-            } else {
-                ordering.reverse()
+            for (column, ascending) in order_by {
+                let ordering = compare_values(
+                    left.get(column).unwrap_or(&Value::Null),
+                    right.get(column).unwrap_or(&Value::Null),
+                );
+                let ordering = if *ascending {
+                    ordering
+                } else {
+                    ordering.reverse()
+                };
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
             }
+            Ordering::Equal
         });
     }
     if let Some(offset) = offset {
@@ -3624,6 +3725,68 @@ mod tests {
         assert_eq!(find("north", 2024).unwrap()["total"], json!(15));
         assert_eq!(find("north", 2025).unwrap()["total"], json!(7));
         assert_eq!(find("south", 2024).unwrap()["total"], json!(3));
+    }
+
+    #[test]
+    fn create_table_as_select() {
+        let mut db = database();
+        let result = db
+            .execute("CREATE TABLE adults AS SELECT id, name FROM users WHERE age >= 18")
+            .unwrap();
+        assert_eq!(result, QueryResult::Affected(2));
+        assert_eq!(db.len("adults"), 2);
+        let result = db.execute("SELECT name FROM adults ORDER BY name").unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(
+                    rows,
+                    vec![json!({ "name": "Ada" }), json!({ "name": "Mateo" })]
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rename_table_moves_rows_and_schema() {
+        let mut db = database();
+        db.execute("ALTER TABLE users RENAME TO people").unwrap();
+        assert_eq!(db.len("people"), 3);
+        assert_eq!(db.len("users"), 0);
+        assert!(db.get(SCHEMA_COLLECTION, "users").is_none());
+        assert!(db.get(SCHEMA_COLLECTION, "people").is_some());
+        assert!(matches!(
+            db.execute("SELECT * FROM users"),
+            Err(SqlError::Execution(_))
+        ));
+    }
+
+    #[test]
+    fn order_by_multiple_columns() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE t (id, a, b)").unwrap();
+        for (id, a, b) in [("1", 1, 2), ("2", 1, 1), ("3", 2, 1)] {
+            db.execute(&format!(
+                "INSERT INTO t (id, a, b) VALUES ('{id}', {a}, {b})"
+            ))
+            .unwrap();
+        }
+        let result = db
+            .execute("SELECT id FROM t ORDER BY a DESC, b ASC")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(
+                    rows,
+                    vec![
+                        json!({ "id": "3" }),
+                        json!({ "id": "2" }),
+                        json!({ "id": "1" })
+                    ]
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     #[test]

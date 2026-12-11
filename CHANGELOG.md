@@ -31,7 +31,9 @@ All notable changes to this project are documented in this file.
 - Common table expressions: `WITH name AS (SELECT ...) SELECT ...`.
 - `INSERT INTO ... SELECT ...`.
 - `CASE WHEN ... THEN ... ELSE ... END` in projections.
-- Multi-column `GROUP BY`.
+- Multi-column `GROUP BY` and multi-column `ORDER BY`.
+- `CREATE TABLE ... AS SELECT ...` and `ALTER TABLE ... RENAME TO ...`.
+- `examples/sql_demo.rs`.
 - Upserts: `INSERT ... ON CONFLICT (column) DO NOTHING` and
   `DO UPDATE SET ...`.
 - Window functions: `ROW_NUMBER`, `RANK`, `DENSE_RANK` and aggregate
