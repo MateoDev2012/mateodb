@@ -28,6 +28,9 @@ All notable changes to this project are documented in this file.
 - Set operations: `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`.
 - Subqueries in `WHERE`: `IN (SELECT ...)` and `[NOT] EXISTS (SELECT ...)`.
 - Column aliases with `AS` for plain and aggregate projections.
+- `CREATE TABLE/INDEX IF NOT EXISTS`, `DROP TABLE/INDEX IF EXISTS`,
+  `ALTER TABLE ... DROP COLUMN`, `ALTER TABLE ... RENAME COLUMN`,
+  `SHOW TABLES` and `DESCRIBE table`.
 
 ## 0.4.0 - 2026-12-10
 

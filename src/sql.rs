@@ -209,6 +209,7 @@ enum Statement {
     CreateTable {
         name: String,
         columns: Vec<ColumnDef>,
+        if_not_exists: bool,
     },
     Insert {
         table: String,
@@ -241,16 +242,32 @@ enum Statement {
         table: String,
         columns: Vec<String>,
         unique: bool,
+        if_not_exists: bool,
     },
     DropTable {
         name: String,
+        if_exists: bool,
     },
     DropIndex {
         name: String,
+        if_exists: bool,
     },
     AlterTableAddColumn {
         table: String,
         column: ColumnDef,
+    },
+    AlterTableDropColumn {
+        table: String,
+        column: String,
+    },
+    AlterTableRenameColumn {
+        table: String,
+        from: String,
+        to: String,
+    },
+    ShowTables,
+    Describe {
+        table: String,
     },
     Truncate {
         table: String,
@@ -637,6 +654,13 @@ impl Parser {
                 }
             }
             "EXPLAIN" => Statement::Explain(Box::new(self.parse_statement()?)),
+            "SHOW" => {
+                self.expect_keyword("TABLES")?;
+                Statement::ShowTables
+            }
+            "DESCRIBE" | "DESC" => Statement::Describe {
+                table: self.ident()?,
+            },
             "BEGIN" | "START" => {
                 self.eat_keyword("TRANSACTION");
                 Statement::Begin
@@ -704,6 +728,7 @@ impl Parser {
             return self.parse_create_index(true);
         }
         self.expect_keyword("TABLE")?;
+        let if_not_exists = self.parse_if_not_exists()?;
         let name = self.ident()?;
         self.expect_symbol('(')?;
         let mut columns = vec![self.parse_column_def()?];
@@ -711,10 +736,15 @@ impl Parser {
             columns.push(self.parse_column_def()?);
         }
         self.expect_symbol(')')?;
-        Ok(Statement::CreateTable { name, columns })
+        Ok(Statement::CreateTable {
+            name,
+            columns,
+            if_not_exists,
+        })
     }
 
     fn parse_create_index(&mut self, unique: bool) -> Result<Statement, SqlError> {
+        let if_not_exists = self.parse_if_not_exists()?;
         let name = self.ident()?;
         self.expect_keyword("ON")?;
         let table = self.ident()?;
@@ -729,18 +759,42 @@ impl Parser {
             table,
             columns,
             unique,
+            if_not_exists,
         })
+    }
+
+    fn parse_if_not_exists(&mut self) -> Result<bool, SqlError> {
+        if self.eat_keyword("IF") {
+            self.expect_keyword("NOT")?;
+            self.expect_keyword("EXISTS")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn parse_if_exists(&mut self) -> Result<bool, SqlError> {
+        if self.eat_keyword("IF") {
+            self.expect_keyword("EXISTS")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     fn parse_drop(&mut self) -> Result<Statement, SqlError> {
         if self.eat_keyword("TABLE") {
+            let if_exists = self.parse_if_exists()?;
             return Ok(Statement::DropTable {
                 name: self.ident()?,
+                if_exists,
             });
         }
         if self.eat_keyword("INDEX") {
+            let if_exists = self.parse_if_exists()?;
             return Ok(Statement::DropIndex {
                 name: self.ident()?,
+                if_exists,
             });
         }
         Err(self.error("expected TABLE or INDEX after DROP"))
@@ -749,10 +803,26 @@ impl Parser {
     fn parse_alter(&mut self) -> Result<Statement, SqlError> {
         self.expect_keyword("TABLE")?;
         let table = self.ident()?;
-        self.expect_keyword("ADD")?;
-        self.eat_keyword("COLUMN");
-        let column = self.parse_column_def()?;
-        Ok(Statement::AlterTableAddColumn { table, column })
+        if self.eat_keyword("ADD") {
+            self.eat_keyword("COLUMN");
+            let column = self.parse_column_def()?;
+            return Ok(Statement::AlterTableAddColumn { table, column });
+        }
+        if self.eat_keyword("DROP") {
+            self.eat_keyword("COLUMN");
+            return Ok(Statement::AlterTableDropColumn {
+                table,
+                column: self.ident()?,
+            });
+        }
+        if self.eat_keyword("RENAME") {
+            self.eat_keyword("COLUMN");
+            let from = self.ident()?;
+            self.expect_keyword("TO")?;
+            let to = self.ident()?;
+            return Ok(Statement::AlterTableRenameColumn { table, from, to });
+        }
+        Err(self.error("expected ADD, DROP or RENAME after ALTER TABLE"))
     }
 
     fn parse_column_def(&mut self) -> Result<ColumnDef, SqlError> {
@@ -1360,9 +1430,13 @@ fn create_index(
     table: &str,
     columns: Vec<String>,
     unique: bool,
+    if_not_exists: bool,
 ) -> Result<QueryResult, SqlError> {
     ensure_table(db, table)?;
     if db.get(INDEX_COLLECTION, name).is_some() {
+        if if_not_exists {
+            return Ok(QueryResult::Ok);
+        }
         return Err(SqlError::Execution(format!("index {name} already exists")));
     }
     if unique {
@@ -1385,15 +1459,98 @@ fn create_index(
     Ok(QueryResult::Ok)
 }
 
-fn drop_index(db: &mut MateoDB, name: &str) -> Result<QueryResult, SqlError> {
+fn drop_index(db: &mut MateoDB, name: &str, if_exists: bool) -> Result<QueryResult, SqlError> {
     if !db.delete(INDEX_COLLECTION, name)? {
+        if if_exists {
+            return Ok(QueryResult::Ok);
+        }
         return Err(SqlError::Execution(format!("index {name} does not exist")));
     }
     Ok(QueryResult::Ok)
 }
 
-fn drop_table(db: &mut MateoDB, name: &str) -> Result<QueryResult, SqlError> {
-    ensure_table(db, name)?;
+fn drop_column(db: &mut MateoDB, table: &str, column: &str) -> Result<QueryResult, SqlError> {
+    let mut schema = load_schema(db, table)?;
+    let before = schema.columns.len();
+    schema.columns.retain(|existing| existing.name != column);
+    if schema.columns.len() == before {
+        return Err(SqlError::Execution(format!(
+            "column {column} does not exist in {table}"
+        )));
+    }
+    for key in db.keys(table) {
+        if let Some(mut row) = db.get(table, &key).cloned() {
+            if let Some(object) = row.as_object_mut() {
+                object.remove(column);
+            }
+            db.set(table, &key, row)?;
+        }
+    }
+    db.set(SCHEMA_COLLECTION, table, schema.to_json())?;
+    Ok(QueryResult::Ok)
+}
+
+fn rename_column(
+    db: &mut MateoDB,
+    table: &str,
+    from: &str,
+    to: &str,
+) -> Result<QueryResult, SqlError> {
+    let mut schema = load_schema(db, table)?;
+    let Some(column) = schema.columns.iter_mut().find(|column| column.name == from) else {
+        return Err(SqlError::Execution(format!(
+            "column {from} does not exist in {table}"
+        )));
+    };
+    column.name = to.to_string();
+    for key in db.keys(table) {
+        if let Some(mut row) = db.get(table, &key).cloned() {
+            if let Some(object) = row.as_object_mut() {
+                if let Some(value) = object.remove(from) {
+                    object.insert(to.to_string(), value);
+                }
+            }
+            db.set(table, &key, row)?;
+        }
+    }
+    db.set(SCHEMA_COLLECTION, table, schema.to_json())?;
+    Ok(QueryResult::Ok)
+}
+
+fn show_tables(db: &MateoDB) -> Result<QueryResult, SqlError> {
+    let rows: Vec<Value> = db
+        .entries(SCHEMA_COLLECTION)
+        .into_iter()
+        .map(|(name, _)| json!({ "table": name }))
+        .collect();
+    Ok(QueryResult::Rows(rows))
+}
+
+fn describe(db: &MateoDB, table: &str) -> Result<QueryResult, SqlError> {
+    let schema = load_schema(db, table)?;
+    let rows: Vec<Value> = schema
+        .columns
+        .iter()
+        .map(|column| {
+            json!({
+                "name": column.name,
+                "type": column.column_type.as_str(),
+                "primary_key": column.primary_key,
+                "not_null": column.not_null,
+                "unique": column.unique,
+            })
+        })
+        .collect();
+    Ok(QueryResult::Rows(rows))
+}
+
+fn drop_table(db: &mut MateoDB, name: &str, if_exists: bool) -> Result<QueryResult, SqlError> {
+    if db.get(SCHEMA_COLLECTION, name).is_none() {
+        if if_exists {
+            return Ok(QueryResult::Ok);
+        }
+        return Err(SqlError::Execution(format!("table {name} does not exist")));
+    }
     for key in db.keys(name) {
         db.delete(name, &key)?;
     }
@@ -1499,7 +1656,11 @@ fn explain(db: &MateoDB, statement: &Statement) -> Result<QueryResult, SqlError>
 
 fn run(db: &mut MateoDB, statement: Statement) -> Result<QueryResult, SqlError> {
     match statement {
-        Statement::CreateTable { name, columns } => create_table(db, &name, &columns),
+        Statement::CreateTable {
+            name,
+            columns,
+            if_not_exists,
+        } => create_table(db, &name, &columns, if_not_exists),
         Statement::Insert {
             table,
             columns,
@@ -1540,10 +1701,17 @@ fn run(db: &mut MateoDB, statement: Statement) -> Result<QueryResult, SqlError> 
             table,
             columns,
             unique,
-        } => create_index(db, &name, &table, columns, unique),
-        Statement::DropTable { name } => drop_table(db, &name),
-        Statement::DropIndex { name } => drop_index(db, &name),
+            if_not_exists,
+        } => create_index(db, &name, &table, columns, unique, if_not_exists),
+        Statement::DropTable { name, if_exists } => drop_table(db, &name, if_exists),
+        Statement::DropIndex { name, if_exists } => drop_index(db, &name, if_exists),
         Statement::AlterTableAddColumn { table, column } => add_column(db, &table, column),
+        Statement::AlterTableDropColumn { table, column } => drop_column(db, &table, &column),
+        Statement::AlterTableRenameColumn { table, from, to } => {
+            rename_column(db, &table, &from, &to)
+        }
+        Statement::ShowTables => show_tables(db),
+        Statement::Describe { table } => describe(db, &table),
         Statement::Truncate { table } => truncate(db, &table),
         Statement::Explain(statement) => explain(db, &statement),
         Statement::Compound { left, op, right } => {
@@ -1629,8 +1797,12 @@ fn create_table(
     db: &mut MateoDB,
     name: &str,
     columns: &[ColumnDef],
+    if_not_exists: bool,
 ) -> Result<QueryResult, SqlError> {
     if db.get(SCHEMA_COLLECTION, name).is_some() {
+        if if_not_exists {
+            return Ok(QueryResult::Ok);
+        }
         return Err(SqlError::Execution(format!("table {name} already exists")));
     }
     let schema = Schema {
@@ -2734,6 +2906,36 @@ mod tests {
             .unwrap();
         match result {
             QueryResult::Rows(rows) => assert_eq!(rows[0], json!({ "r": "north", "total": 15 })),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extended_ddl() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE IF NOT EXISTS t (id TEXT PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        db.execute("CREATE TABLE IF NOT EXISTS t (id TEXT)")
+            .unwrap();
+        db.execute("INSERT INTO t (id, v) VALUES ('1', 1)").unwrap();
+        db.execute("ALTER TABLE t RENAME COLUMN v TO value")
+            .unwrap();
+        assert_eq!(db.get("t", "1").unwrap().get("value"), Some(&json!(1)));
+        db.execute("ALTER TABLE t DROP COLUMN value").unwrap();
+        assert_eq!(db.get("t", "1").unwrap().get("value"), None);
+        match db.execute("DESCRIBE t").unwrap() {
+            QueryResult::Rows(rows) => assert_eq!(rows.len(), 1),
+            other => panic!("unexpected result: {other:?}"),
+        }
+        db.execute("DROP TABLE IF EXISTS missing").unwrap();
+        db.execute("DROP INDEX IF EXISTS missing").unwrap();
+        assert!(matches!(
+            db.execute("DROP TABLE missing"),
+            Err(SqlError::Execution(_))
+        ));
+        db.execute("DROP TABLE t").unwrap();
+        match db.execute("SHOW TABLES").unwrap() {
+            QueryResult::Rows(rows) => assert!(rows.is_empty()),
             other => panic!("unexpected result: {other:?}"),
         }
     }

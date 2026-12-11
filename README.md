@@ -136,7 +136,8 @@ Subqueries in `WHERE`: `IN (SELECT ...)` and `[NOT] EXISTS (SELECT ...)`.
 
 Column aliases with `AS` (`SELECT name AS username, SUM(amount) AS total`).
 
-DDL and indexes: `DROP TABLE`, `ALTER TABLE ... ADD COLUMN`, `TRUNCATE`,
+DDL and indexes (with `IF [NOT] EXISTS`, `ALTER TABLE ... DROP/RENAME COLUMN`,
+`SHOW TABLES`, `DESCRIBE table`): `DROP TABLE`, `ALTER TABLE ... ADD COLUMN`, `TRUNCATE`,
 `CREATE [UNIQUE] INDEX name ON table (column, ...)`, `DROP INDEX` and
 `EXPLAIN <statement>` to see the chosen plan.
 
