@@ -145,7 +145,10 @@ Column `DEFAULT` values, `INSERT ... DEFAULT VALUES` and
 `execute_script` runs multiple ';'-separated statements, and
 `EXPLAIN ANALYZE` executes a statement and reports rows plus elapsed time.
 
-Scalar functions: `LOWER`, `UPPER`, `LENGTH`, `COALESCE`, `NULLIF`, `ABS` and `ROUND`.
+Column types: `INTEGER`, `REAL`, `TEXT`, `BOOLEAN`, `JSON`, `DECIMAL`,
+`DATE`, `TIMESTAMP`, `JSONB` and `ARRAY`.
+
+Scalar functions (plus `CURRENT_DATE`, `CURRENT_TIMESTAMP` and `NOW()`): `LOWER`, `UPPER`, `LENGTH`, `COALESCE`, `NULLIF`, `ABS` and `ROUND`.
 
 `CASE WHEN ... THEN ... ELSE ... END` expressions in projections.
 

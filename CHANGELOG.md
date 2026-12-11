@@ -39,6 +39,8 @@ All notable changes to this project are documented in this file.
 - `SELECT` without `FROM` and literal projections (`SELECT 1 AS one`).
 - `MateoDB::execute_script` for multiple ';'-separated statements.
 - `EXPLAIN ANALYZE` with row count and elapsed time.
+- Additional column types: `DECIMAL`, `DATE`, `TIMESTAMP`, `JSONB`, `ARRAY`.
+- `CURRENT_DATE`, `CURRENT_TIMESTAMP` and `NOW()` scalar functions.
 - Pagination on collection listings (`?limit=&offset=`) and `Client::keys_page`.
 - Client transaction helpers: `begin`, `commit`, `rollback`, `get_in`,
   `put_in` and `delete_in`.

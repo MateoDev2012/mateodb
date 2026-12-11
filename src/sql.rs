@@ -447,6 +447,9 @@ enum ScalarFn {
     NullIf,
     Abs,
     Round,
+    CurrentDate,
+    CurrentTimestamp,
+    Now,
 }
 
 impl ScalarFn {
@@ -459,6 +462,9 @@ impl ScalarFn {
             "NULLIF" => Some(Self::NullIf),
             "ABS" => Some(Self::Abs),
             "ROUND" => Some(Self::Round),
+            "CURRENT_DATE" => Some(Self::CurrentDate),
+            "CURRENT_TIMESTAMP" => Some(Self::CurrentTimestamp),
+            "NOW" => Some(Self::Now),
             _ => None,
         }
     }
@@ -472,6 +478,9 @@ impl ScalarFn {
             Self::NullIf => "nullif",
             Self::Abs => "abs",
             Self::Round => "round",
+            Self::CurrentDate => "current_date",
+            Self::CurrentTimestamp => "current_timestamp",
+            Self::Now => "now",
         }
     }
 }
@@ -530,6 +539,11 @@ enum ColumnType {
     Real,
     Text,
     Boolean,
+    Decimal,
+    Date,
+    Timestamp,
+    Jsonb,
+    Array,
 }
 
 impl ColumnType {
@@ -540,6 +554,11 @@ impl ColumnType {
             "TEXT" | "STRING" | "VARCHAR" => Some(Self::Text),
             "BOOLEAN" | "BOOL" => Some(Self::Boolean),
             "JSON" => Some(Self::Json),
+            "DECIMAL" | "NUMERIC" => Some(Self::Decimal),
+            "DATE" => Some(Self::Date),
+            "TIMESTAMP" | "DATETIME" => Some(Self::Timestamp),
+            "JSONB" => Some(Self::Jsonb),
+            "ARRAY" => Some(Self::Array),
             _ => None,
         }
     }
@@ -551,6 +570,11 @@ impl ColumnType {
             Self::Real => "real",
             Self::Text => "text",
             Self::Boolean => "boolean",
+            Self::Decimal => "decimal",
+            Self::Date => "date",
+            Self::Timestamp => "timestamp",
+            Self::Jsonb => "jsonb",
+            Self::Array => "array",
         }
     }
 
@@ -560,6 +584,11 @@ impl ColumnType {
             "real" => Self::Real,
             "text" => Self::Text,
             "boolean" => Self::Boolean,
+            "decimal" => Self::Decimal,
+            "date" => Self::Date,
+            "timestamp" => Self::Timestamp,
+            "jsonb" => Self::Jsonb,
+            "array" => Self::Array,
             _ => Self::Json,
         }
     }
@@ -571,6 +600,23 @@ impl ColumnType {
             Self::Real => value.is_number(),
             Self::Text => value.is_string(),
             Self::Boolean => value.is_boolean(),
+            Self::Decimal => value.is_number(),
+            Self::Date => value.as_str().is_some_and(is_date),
+            Self::Timestamp => value.as_str().is_some_and(is_timestamp),
+            Self::Jsonb => {
+                value.is_object()
+                    || value.is_array()
+                    || value.as_str().is_some_and(|text| {
+                        serde_json::from_str::<Value>(text)
+                            .is_ok_and(|parsed| parsed.is_object() || parsed.is_array())
+                    })
+            }
+            Self::Array => {
+                value.is_array()
+                    || value.as_str().is_some_and(|text| {
+                        serde_json::from_str::<Value>(text).is_ok_and(|parsed| parsed.is_array())
+                    })
+            }
         }
     }
 }
@@ -1513,12 +1559,21 @@ impl Parser {
         if let Some(Token::Word(word)) = self.peek() {
             if let Some(function) = ScalarFn::parse(word) {
                 self.position += 1;
-                self.expect_symbol('(')?;
-                let mut args = vec![self.parse_argument()?];
-                while self.eat_symbol(',') {
-                    args.push(self.parse_argument()?);
+                let mut args = Vec::new();
+                if self.eat_symbol('(') {
+                    if !matches!(self.peek(), Some(Token::Symbol(')'))) {
+                        args.push(self.parse_argument()?);
+                        while self.eat_symbol(',') {
+                            args.push(self.parse_argument()?);
+                        }
+                    }
+                    self.expect_symbol(')')?;
+                } else if !matches!(
+                    function,
+                    ScalarFn::CurrentDate | ScalarFn::CurrentTimestamp | ScalarFn::Now
+                ) {
+                    return Err(self.error(format!("{} requires parentheses", function.as_str())));
                 }
-                self.expect_symbol(')')?;
                 let alias = self.parse_alias()?;
                 return Ok(SelectItem::Function {
                     function,
@@ -1940,6 +1995,70 @@ impl Parser {
             position: self.position,
         }
     }
+}
+
+fn is_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && value[0..4].parse::<u32>().is_ok()
+        && value[5..7]
+            .parse::<u32>()
+            .is_ok_and(|month| (1..=12).contains(&month))
+        && value[8..10]
+            .parse::<u32>()
+            .is_ok_and(|day| (1..=31).contains(&day))
+}
+
+fn is_timestamp(value: &str) -> bool {
+    match value.split_once(['T', ' ']) {
+        Some((date, time)) => {
+            is_date(date)
+                && time.len() >= 8
+                && time[0..2].parse::<u32>().is_ok()
+                && time.as_bytes()[2] == b':'
+                && time[3..5].parse::<u32>().is_ok_and(|minutes| minutes < 60)
+                && time.as_bytes()[5] == b':'
+        }
+        None => false,
+    }
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_position = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_position + 2) / 5 + 1) as u32;
+    let month = if month_position < 10 {
+        month_position + 3
+    } else {
+        month_position - 9
+    } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+fn now_parts() -> (i64, u32, u32, u32, u32, u32) {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    let days = seconds.div_euclid(86_400);
+    let remainder = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    (
+        year,
+        month,
+        day,
+        (remainder / 3600) as u32,
+        ((remainder % 3600) / 60) as u32,
+        (remainder % 60) as u32,
+    )
 }
 
 fn is_reserved_table_word(word: &str) -> bool {
@@ -3213,6 +3332,16 @@ fn evaluate_function(function: ScalarFn, args: &[Argument], row: &Value) -> Valu
                 }
                 None => Value::Null,
             }
+        }
+        ScalarFn::CurrentDate => {
+            let (year, month, day, _, _, _) = now_parts();
+            json!(format!("{year:04}-{month:02}-{day:02}"))
+        }
+        ScalarFn::CurrentTimestamp | ScalarFn::Now => {
+            let (year, month, day, hour, minute, second) = now_parts();
+            json!(format!(
+                "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+            ))
         }
     }
 }
@@ -4799,6 +4928,46 @@ mod tests {
                 assert_eq!(rows[0]["analyze"], json!(true));
                 assert_eq!(rows[0]["rows"], json!(1));
                 assert!(rows[0]["elapsed_ms"].is_number());
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn advanced_types_are_validated() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE events (id, day DATE, at TIMESTAMP, payload JSONB, tags ARRAY, price DECIMAL)")
+            .unwrap();
+        db.execute("INSERT INTO events (id, day, at, payload, tags, price) VALUES ('1', '2026-12-11', '2026-12-11T10:30:00Z', '{\"a\":1}', '[1,2]', 9.99)")
+            .unwrap();
+        assert!(matches!(
+            db.execute("INSERT INTO events (id, day) VALUES ('2', 'not-a-date')"),
+            Err(SqlError::Execution(_))
+        ));
+        assert!(matches!(
+            db.execute("INSERT INTO events (id, payload) VALUES ('3', 'plain')"),
+            Err(SqlError::Execution(_))
+        ));
+        assert!(matches!(
+            db.execute("INSERT INTO events (id, tags) VALUES ('4', 'not-array')"),
+            Err(SqlError::Execution(_))
+        ));
+    }
+
+    #[test]
+    fn date_and_time_functions() {
+        let mut db = MateoDB::in_memory();
+        let result = db
+            .execute("SELECT CURRENT_DATE AS today, NOW() AS now")
+            .unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                let today = rows[0]["today"].as_str().unwrap().to_string();
+                assert_eq!(today.len(), 10);
+                assert!(is_date(&today));
+                let now = rows[0]["now"].as_str().unwrap();
+                assert!(now.contains('T'));
+                assert!(now.ends_with('Z'));
             }
             other => panic!("unexpected result: {other:?}"),
         }
