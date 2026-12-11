@@ -348,6 +348,8 @@ enum SelectItem {
     },
 }
 
+type WindowSpec = (Option<String>, Option<(String, bool)>);
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum WindowFn {
     RowNumber,
@@ -1175,7 +1177,7 @@ impl Parser {
         Ok(SelectItem::Column { name, alias })
     }
 
-    fn parse_window_spec(&mut self) -> Result<(Option<String>, Option<(String, bool)>), SqlError> {
+    fn parse_window_spec(&mut self) -> Result<WindowSpec, SqlError> {
         self.expect_symbol('(')?;
         let partition_by = if self.eat_keyword("PARTITION") {
             self.expect_keyword("BY")?;
