@@ -232,6 +232,7 @@ enum Statement {
         columns: Vec<String>,
         values: Vec<Value>,
         conflict: Option<ConflictAction>,
+        returning: Option<Projection>,
     },
     InsertSelect {
         table: String,
@@ -254,10 +255,12 @@ enum Statement {
         table: String,
         assignments: Vec<(String, Value)>,
         filter: Option<Condition>,
+        returning: Option<Projection>,
     },
     Delete {
         table: String,
         filter: Option<Condition>,
+        returning: Option<Projection>,
     },
     CreateIndex {
         name: String,
@@ -1062,12 +1065,36 @@ impl Parser {
             }
         }
 
+        let returning = self.parse_returning()?;
         Ok(Statement::Insert {
             table,
             columns,
             values,
             conflict,
+            returning,
         })
+    }
+
+    fn parse_returning(&mut self) -> Result<Option<Projection>, SqlError> {
+        if !self.eat_keyword("RETURNING") {
+            return Ok(None);
+        }
+        let projection = if self.eat_symbol('*') {
+            Projection::All
+        } else {
+            let mut items = vec![SelectItem::Column {
+                name: self.column_ref()?,
+                alias: self.parse_alias()?,
+            }];
+            while self.eat_symbol(',') {
+                items.push(SelectItem::Column {
+                    name: self.column_ref()?,
+                    alias: self.parse_alias()?,
+                });
+            }
+            Projection::Items(items)
+        };
+        Ok(Some(projection))
     }
 
     fn parse_select(&mut self) -> Result<Statement, SqlError> {
@@ -1209,10 +1236,12 @@ impl Parser {
         } else {
             None
         };
+        let returning = self.parse_returning()?;
         Ok(Statement::Update {
             table,
             assignments,
             filter,
+            returning,
         })
     }
 
@@ -1224,7 +1253,12 @@ impl Parser {
         } else {
             None
         };
-        Ok(Statement::Delete { table, filter })
+        let returning = self.parse_returning()?;
+        Ok(Statement::Delete {
+            table,
+            filter,
+            returning,
+        })
     }
 
     fn parse_select_item(&mut self) -> Result<SelectItem, SqlError> {
@@ -2018,7 +2052,8 @@ fn run_with(
             columns,
             values,
             conflict,
-        } => insert(db, &table, columns, values, conflict),
+            returning,
+        } => insert(db, &table, columns, values, conflict, returning),
         Statement::InsertSelect {
             table,
             columns,
@@ -2040,7 +2075,7 @@ fn run_with(
                     .map(|column| row.get(column).cloned().unwrap_or(Value::Null))
                     .collect();
                 if let QueryResult::Affected(count) =
-                    insert(db, &table, columns.clone(), values, None)?
+                    insert(db, &table, columns.clone(), values, None, None)?
                 {
                     affected += count;
                 }
@@ -2076,8 +2111,13 @@ fn run_with(
             table,
             assignments,
             filter,
-        } => update(db, &table, assignments, filter.as_ref()),
-        Statement::Delete { table, filter } => delete(db, &table, filter.as_ref()),
+            returning,
+        } => update(db, &table, assignments, filter.as_ref(), returning),
+        Statement::Delete {
+            table,
+            filter,
+            returning,
+        } => delete(db, &table, filter.as_ref(), returning),
         Statement::CreateIndex {
             name,
             table,
@@ -2133,7 +2173,9 @@ fn run_with(
                     Value::Object(object) => object.into_iter().unzip(),
                     _ => continue,
                 };
-                if let QueryResult::Affected(count) = insert(db, &name, columns, values, None)? {
+                if let QueryResult::Affected(count) =
+                    insert(db, &name, columns, values, None, None)?
+                {
                     affected += count;
                 }
             }
@@ -2317,6 +2359,7 @@ fn insert(
     columns: Vec<String>,
     values: Vec<Value>,
     conflict: Option<ConflictAction>,
+    returning: Option<Projection>,
 ) -> Result<QueryResult, SqlError> {
     ensure_table(db, table)?;
     let schema = load_schema(db, table)?;
@@ -2333,7 +2376,12 @@ fn insert(
     };
     if let Some(existing) = db.get(table, &key).cloned() {
         match conflict {
-            Some(ConflictAction::DoNothing) => return Ok(QueryResult::Affected(0)),
+            Some(ConflictAction::DoNothing) => {
+                return Ok(match returning {
+                    Some(_) => QueryResult::Rows(Vec::new()),
+                    None => QueryResult::Affected(0),
+                })
+            }
             Some(ConflictAction::DoUpdate(assignments)) => {
                 let mut updated = existing;
                 if let Some(object) = updated.as_object_mut() {
@@ -2344,16 +2392,22 @@ fn insert(
                 let schema = load_schema(db, table)?;
                 validate_row(db, table, &schema, &updated, Some(&key))?;
                 validate_unique_indexes(db, table, &updated, Some(&key))?;
+                let returned = returning
+                    .as_ref()
+                    .map(|projection| QueryResult::Rows(vec![project(&updated, projection)]));
                 db.set(table, &key, updated)?;
-                return Ok(QueryResult::Affected(1));
+                return Ok(returned.unwrap_or(QueryResult::Affected(1)));
             }
             None => return Err(SqlError::Execution(format!("duplicate key {key}"))),
         }
     }
     validate_row(db, table, &schema, &row, None)?;
     validate_unique_indexes(db, table, &row, None)?;
+    let returned = returning
+        .as_ref()
+        .map(|projection| QueryResult::Rows(vec![project(&row, projection)]));
     db.set(table, &key, row)?;
-    Ok(QueryResult::Affected(1))
+    Ok(returned.unwrap_or(QueryResult::Affected(1)))
 }
 
 fn next_row_key(db: &mut MateoDB) -> Result<String, SqlError> {
@@ -2926,6 +2980,7 @@ fn update(
     table: &str,
     assignments: Vec<(String, Value)>,
     filter: Option<&Condition>,
+    returning: Option<Projection>,
 ) -> Result<QueryResult, SqlError> {
     ensure_table(db, table)?;
     let schema = load_schema(db, table)?;
@@ -2935,6 +2990,7 @@ fn update(
         .filter(|(_, row)| filter.is_none_or(|condition| row_matches(row, condition)))
         .map(|(key, _)| key.to_string())
         .collect();
+    let mut returned = Vec::new();
     for key in &keys {
         let Some(mut row) = db.get(table, key).cloned() else {
             continue;
@@ -2946,15 +3002,23 @@ fn update(
         }
         validate_row(db, table, &schema, &row, Some(key))?;
         validate_unique_indexes(db, table, &row, Some(key))?;
+        if let Some(projection) = &returning {
+            returned.push(project(&row, projection));
+        }
         db.set(table, key, row)?;
     }
-    Ok(QueryResult::Affected(keys.len()))
+    if returning.is_some() {
+        Ok(QueryResult::Rows(returned))
+    } else {
+        Ok(QueryResult::Affected(keys.len()))
+    }
 }
 
 fn delete(
     db: &mut MateoDB,
     table: &str,
     filter: Option<&Condition>,
+    returning: Option<Projection>,
 ) -> Result<QueryResult, SqlError> {
     ensure_table(db, table)?;
     let keys: Vec<String> = db
@@ -2963,10 +3027,20 @@ fn delete(
         .filter(|(_, row)| filter.is_none_or(|condition| row_matches(row, condition)))
         .map(|(key, _)| key.to_string())
         .collect();
+    let mut returned = Vec::new();
     for key in &keys {
+        if let Some(projection) = &returning {
+            if let Some(row) = db.get(table, key).cloned() {
+                returned.push(project(&row, projection));
+            }
+        }
         db.delete(table, key)?;
     }
-    Ok(QueryResult::Affected(keys.len()))
+    if returning.is_some() {
+        Ok(QueryResult::Rows(returned))
+    } else {
+        Ok(QueryResult::Affected(keys.len()))
+    }
 }
 
 fn row_matches(row: &Value, condition: &Condition) -> bool {
@@ -3924,6 +3998,35 @@ mod tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn returning_clause() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE t (id TEXT PRIMARY KEY, v INTEGER)")
+            .unwrap();
+
+        let result = db
+            .execute("INSERT INTO t (id, v) VALUES ('1', 10) RETURNING *")
+            .unwrap();
+        assert_eq!(
+            result,
+            QueryResult::Rows(vec![json!({ "id": "1", "v": 10 })])
+        );
+
+        let result = db
+            .execute("UPDATE t SET v = 20 WHERE id = '1' RETURNING v")
+            .unwrap();
+        assert_eq!(result, QueryResult::Rows(vec![json!({ "v": 20 })]));
+
+        let result = db
+            .execute("DELETE FROM t WHERE id = '1' RETURNING *")
+            .unwrap();
+        assert_eq!(
+            result,
+            QueryResult::Rows(vec![json!({ "id": "1", "v": 20 })])
+        );
+        assert_eq!(db.len("t"), 0);
     }
 
     #[test]

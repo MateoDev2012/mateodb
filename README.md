@@ -132,6 +132,8 @@ VALUES`, `SELECT` with `WHERE`/`AND`/`OR`, `INNER JOIN`, `LEFT JOIN`,
 
 `INSERT INTO ... SELECT ...` for copying rows between tables.
 
+`RETURNING` on `INSERT`, `UPDATE` and `DELETE` to get the affected rows back.
+
 `CASE WHEN ... THEN ... ELSE ... END` expressions in projections.
 
 Multi-column `GROUP BY a, b`, multi-column `ORDER BY a, b [NULLS FIRST|LAST]`,
