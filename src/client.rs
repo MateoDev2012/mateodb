@@ -115,7 +115,92 @@ impl Client {
         self.request("POST", "/v1/sql", Some(&json!({ "query": query })))
     }
 
+    /// Starts a server transaction and returns its JSON payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the server rejects the request.
+    pub fn begin(&self) -> Result<Value> {
+        self.request_with("POST", "/v1/tx/begin", None, None)
+    }
+
+    /// Commits a server transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the server rejects the commit.
+    pub fn commit(&self, transaction: &str) -> Result<Value> {
+        self.request_with("POST", "/v1/tx/commit", None, Some(transaction))
+    }
+
+    /// Rolls back a server transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the server rejects the rollback.
+    pub fn rollback(&self, transaction: &str) -> Result<Value> {
+        self.request_with("POST", "/v1/tx/rollback", None, Some(transaction))
+    }
+
+    /// Reads a document inside a transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request fails.
+    pub fn get_in(&self, transaction: &str, collection: &str, key: &str) -> Result<Value> {
+        self.request_with(
+            "GET",
+            &format!("/v1/{}/{}", encode_segment(collection), encode_segment(key)),
+            None,
+            Some(transaction),
+        )
+    }
+
+    /// Writes a document inside a transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request fails.
+    pub fn put_in(
+        &self,
+        transaction: &str,
+        collection: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<Value> {
+        self.request_with(
+            "PUT",
+            &format!("/v1/{}/{}", encode_segment(collection), encode_segment(key)),
+            Some(value),
+            Some(transaction),
+        )
+    }
+
+    /// Deletes a document inside a transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request fails.
+    pub fn delete_in(&self, transaction: &str, collection: &str, key: &str) -> Result<Value> {
+        self.request_with(
+            "DELETE",
+            &format!("/v1/{}/{}", encode_segment(collection), encode_segment(key)),
+            None,
+            Some(transaction),
+        )
+    }
+
     fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        self.request_with(method, path, body, None)
+    }
+
+    fn request_with(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        session: Option<&str>,
+    ) -> Result<Value> {
         let mut stream = TcpStream::connect(&self.addr)?;
         let payload = match body {
             Some(value) => serde_json::to_vec(value)?,
@@ -132,6 +217,9 @@ impl Client {
         }
         if let Some(token) = &self.token {
             head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        if let Some(session) = session {
+            head.push_str(&format!("X-Transaction-Id: {session}\r\n"));
         }
         head.push_str("\r\n");
 

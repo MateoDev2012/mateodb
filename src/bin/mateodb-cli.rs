@@ -113,8 +113,27 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             db.compact()?;
             println!("restored into {}", data.display());
         }
+        "check" => {
+            if !data.exists() {
+                return Err(format!("data directory {} does not exist", data.display()).into());
+            }
+            let db = MateoDB::open_from_env(&data)?;
+            println!(
+                "ok: {} collections, {} documents",
+                db.collections().len(),
+                db.total_len()
+            );
+            for collection in db.collections() {
+                println!("  {collection}: {}", db.len(&collection));
+            }
+        }
+        "compact" => {
+            let mut db = MateoDB::open_from_env(&data)?;
+            db.compact()?;
+            println!("compacted {}", data.display());
+        }
         "help" | "--help" | "-h" => {
-            println!("mateodb-cli <info|backup|restore> [--data DIR] [--out FILE] [--from FILE]");
+            println!("mateodb-cli <info|check|compact|backup|restore> [--data DIR] [--out FILE] [--from FILE]");
         }
         other => return Err(format!("unknown command: {other}").into()),
     }

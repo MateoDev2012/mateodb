@@ -316,13 +316,16 @@ Includes requests, errors, SQL queries and whether a transaction is open.
 
 ```sh
 mateodb-cli info    --data ./data
+mateodb-cli check   --data ./data
+mateodb-cli compact --data ./data
 mateodb-cli backup  --data ./data --out backup.json
 mateodb-cli restore --data ./data --from backup.json
 ```
 
 ## Clients
 
-- Rust: `mateodb::Client` (in this crate).
+- Rust: `mateodb::Client` (in this crate), with transaction helpers
+  (`begin`, `commit`, `rollback`, `get_in`, `put_in`, `delete_in`).
 - Python: `clients/python/mateodb.py` (standard library only).
 - JavaScript: `clients/js/mateodb.js` (fetch-based, ESM).
 

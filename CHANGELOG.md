@@ -32,6 +32,10 @@ All notable changes to this project are documented in this file.
 - `INSERT INTO ... SELECT ...`.
 - `RETURNING` clause on `INSERT`, `UPDATE` and `DELETE`.
 - Table aliases and aggregate `FILTER (WHERE ...)`.
+- Client transaction helpers: `begin`, `commit`, `rollback`, `get_in`,
+  `put_in` and `delete_in`.
+- `mateodb-cli check` and `mateodb-cli compact`.
+- End-to-end integration tests in `tests/integration.rs`.
 - Scalar functions: `LOWER`, `UPPER`, `LENGTH`, `COALESCE`, `NULLIF`, `ABS`, `ROUND`.
 - `CASE WHEN ... THEN ... ELSE ... END` in projections.
 - Multi-column `GROUP BY` and multi-column `ORDER BY` with `NULLS FIRST/LAST`.
