@@ -34,7 +34,9 @@ All notable changes to this project are documented in this file.
 - Table aliases and aggregate `FILTER (WHERE ...)`.
 - `UPDATE ... FROM`, `DELETE ... USING` and column-to-column comparisons in
   `WHERE`.
-- Column `DEFAULT` values, applied on insert, and `INSERT ... DEFAULT VALUES`.
+- Column `DEFAULT` values, applied on insert, `INSERT ... DEFAULT VALUES` and
+  `ALTER TABLE ... ALTER COLUMN ... SET/DROP DEFAULT`.
+- `SELECT` without `FROM` and literal projections (`SELECT 1 AS one`).
 - Pagination on collection listings (`?limit=&offset=`) and `Client::keys_page`.
 - Client transaction helpers: `begin`, `commit`, `rollback`, `get_in`,
   `put_in` and `delete_in`.

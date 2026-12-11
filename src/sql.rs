@@ -293,6 +293,11 @@ enum Statement {
         from: String,
         to: String,
     },
+    AlterColumnDefault {
+        table: String,
+        column: String,
+        value: Option<Value>,
+    },
     ShowTables,
     Describe {
         table: String,
@@ -389,6 +394,10 @@ enum SelectItem {
     Function {
         function: ScalarFn,
         args: Vec<Argument>,
+        alias: Option<String>,
+    },
+    Literal {
+        value: Value,
         alias: Option<String>,
     },
 }
@@ -1029,6 +1038,26 @@ impl Parser {
                 column: self.ident()?,
             });
         }
+        if self.eat_keyword("ALTER") {
+            self.eat_keyword("COLUMN");
+            let column = self.ident()?;
+            if self.eat_keyword("SET") {
+                self.expect_keyword("DEFAULT")?;
+                let value = self.literal()?;
+                return Ok(Statement::AlterColumnDefault {
+                    table,
+                    column,
+                    value: Some(value),
+                });
+            }
+            self.expect_keyword("DROP")?;
+            self.expect_keyword("DEFAULT")?;
+            return Ok(Statement::AlterColumnDefault {
+                table,
+                column,
+                value: None,
+            });
+        }
         if self.eat_keyword("RENAME") {
             if self.eat_keyword("TO") {
                 return Ok(Statement::AlterTableRename {
@@ -1205,9 +1234,13 @@ impl Parser {
             }
             Projection::Items(items)
         };
-        self.expect_keyword("FROM")?;
-        let table = self.ident()?;
-        let alias = self.parse_table_alias()?;
+        let (table, alias) = if self.eat_keyword("FROM") {
+            let table = self.ident()?;
+            let alias = self.parse_table_alias()?;
+            (table, alias)
+        } else {
+            (String::new(), None)
+        };
 
         let mut joins = Vec::new();
         loop {
@@ -1414,6 +1447,24 @@ impl Parser {
                 else_value,
                 alias,
             });
+        }
+        match self.peek() {
+            Some(Token::Str(_)) | Some(Token::Number(_)) => {
+                let value = self.literal()?;
+                let alias = self.parse_alias()?;
+                return Ok(SelectItem::Literal { value, alias });
+            }
+            Some(Token::Word(word))
+                if matches!(
+                    word.to_ascii_uppercase().as_str(),
+                    "TRUE" | "FALSE" | "NULL"
+                ) =>
+            {
+                let value = self.literal()?;
+                let alias = self.parse_alias()?;
+                return Ok(SelectItem::Literal { value, alias });
+            }
+            _ => {}
         }
         if let Some(Token::Word(word)) = self.peek() {
             if let Some(function) = ScalarFn::parse(word) {
@@ -2108,6 +2159,27 @@ fn rename_table(db: &mut MateoDB, table: &str, to: &str) -> Result<QueryResult, 
     Ok(QueryResult::Ok)
 }
 
+fn alter_column_default(
+    db: &mut MateoDB,
+    table: &str,
+    column: &str,
+    value: Option<Value>,
+) -> Result<QueryResult, SqlError> {
+    let mut schema = load_schema(db, table)?;
+    let Some(definition) = schema
+        .columns
+        .iter_mut()
+        .find(|definition| definition.name == column)
+    else {
+        return Err(SqlError::Execution(format!(
+            "column {column} does not exist in {table}"
+        )));
+    };
+    definition.default = value;
+    db.set(SCHEMA_COLLECTION, table, schema.to_json())?;
+    Ok(QueryResult::Ok)
+}
+
 fn show_tables(db: &MateoDB) -> Result<QueryResult, SqlError> {
     let mut rows: Vec<Value> = db
         .entries(SCHEMA_COLLECTION)
@@ -2384,6 +2456,11 @@ fn run_with(
             rename_column(db, &table, &from, &to)
         }
         Statement::AlterTableRename { table, to } => rename_table(db, &table, &to),
+        Statement::AlterColumnDefault {
+            table,
+            column,
+            value,
+        } => alter_column_default(db, &table, &column, value),
         Statement::CreateTableAs { name, query } => {
             if db.get(SCHEMA_COLLECTION, &name).is_some() {
                 return Err(SqlError::Execution(format!("table {name} already exists")));
@@ -2723,7 +2800,7 @@ fn select(
     offset: Option<usize>,
     ctes: &HashMap<String, Vec<Value>>,
 ) -> Result<QueryResult, SqlError> {
-    let view_sql = if ctes.contains_key(table) {
+    let view_sql = if table.is_empty() || ctes.contains_key(table) {
         None
     } else if let Some(sql) = db.get(VIEW_COLLECTION, table).and_then(Value::as_str) {
         Some(sql.to_string())
@@ -2738,7 +2815,9 @@ fn select(
     };
     let filter = resolved_filter.as_ref();
 
-    let base_rows: Vec<Value> = if let Some(rows) = ctes.get(table) {
+    let base_rows: Vec<Value> = if table.is_empty() {
+        vec![json!({})]
+    } else if let Some(rows) = ctes.get(table) {
         rows.clone()
     } else if let Some(sql) = view_sql {
         match execute(db, &sql)? {
@@ -3010,6 +3089,10 @@ fn project(row: &Value, projection: &Projection) -> Value {
                         });
                         out.insert(key, evaluate_function(*function, args, row));
                     }
+                    SelectItem::Literal { value, alias } => {
+                        let key = alias.clone().unwrap_or_else(|| value.to_string());
+                        out.insert(key, value.clone());
+                    }
                     SelectItem::Aggregate { .. } => {}
                 }
             }
@@ -3140,6 +3223,10 @@ fn aggregate_row(projection: &Projection, rows: &[Value]) -> Value {
                         });
                         let first = rows.first().unwrap_or(&Value::Null);
                         out.insert(key, evaluate_function(*function, args, first));
+                    }
+                    SelectItem::Literal { value, alias } => {
+                        let key = alias.clone().unwrap_or_else(|| value.to_string());
+                        out.insert(key, value.clone());
                     }
                     SelectItem::Window { .. } => {}
                 }
@@ -4583,6 +4670,43 @@ mod tests {
         let row = db.get("logs", "row-1").unwrap();
         assert_eq!(row.get("message"), Some(&json!("none")));
         assert_eq!(row.get("level"), Some(&json!(1)));
+    }
+
+    #[test]
+    fn select_without_from() {
+        let mut db = MateoDB::in_memory();
+        let result = db.execute("SELECT 1 AS one, 'hello' AS greeting").unwrap();
+        match result {
+            QueryResult::Rows(rows) => {
+                assert_eq!(rows, vec![json!({ "one": 1, "greeting": "hello" })]);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn alter_column_default() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE t (id, status TEXT DEFAULT 'active')")
+            .unwrap();
+        db.execute("INSERT INTO t (id) VALUES ('1')").unwrap();
+        assert_eq!(
+            db.get("t", "1").unwrap().get("status"),
+            Some(&json!("active"))
+        );
+
+        db.execute("ALTER TABLE t ALTER COLUMN status SET DEFAULT 'idle'")
+            .unwrap();
+        db.execute("INSERT INTO t (id) VALUES ('2')").unwrap();
+        assert_eq!(
+            db.get("t", "2").unwrap().get("status"),
+            Some(&json!("idle"))
+        );
+
+        db.execute("ALTER TABLE t ALTER COLUMN status DROP DEFAULT")
+            .unwrap();
+        db.execute("INSERT INTO t (id) VALUES ('3')").unwrap();
+        assert_eq!(db.get("t", "3").unwrap().get("status"), None);
     }
 
     #[test]

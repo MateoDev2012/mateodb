@@ -137,7 +137,10 @@ VALUES`, `SELECT` with `WHERE`/`AND`/`OR`, `INNER JOIN`, `LEFT JOIN`,
 Table aliases (`FROM users u`, `JOIN orders o ON ...`) and aggregate
 `FILTER (WHERE ...)`.
 
-Column `DEFAULT` values and `INSERT ... DEFAULT VALUES`.
+Column `DEFAULT` values, `INSERT ... DEFAULT VALUES` and
+`ALTER TABLE ... ALTER COLUMN ... SET/DROP DEFAULT`.
+
+`SELECT` without `FROM` for constant expressions (`SELECT 1 AS one`).
 
 Scalar functions: `LOWER`, `UPPER`, `LENGTH`, `COALESCE`, `NULLIF`, `ABS` and `ROUND`.
 
