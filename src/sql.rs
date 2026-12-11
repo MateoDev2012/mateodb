@@ -243,7 +243,7 @@ enum Statement {
         projection: Projection,
         filter: Option<Condition>,
         joins: Vec<Join>,
-        group_by: Option<String>,
+        group_by: Vec<String>,
         having: Option<Condition>,
         distinct: bool,
         order_by: Option<(String, bool)>,
@@ -1087,12 +1087,16 @@ impl Parser {
         } else {
             None
         };
-        let group_by = if self.eat_keyword("GROUP") {
+        let mut group_by = Vec::new();
+        if self.eat_keyword("GROUP") {
             self.expect_keyword("BY")?;
-            Some(self.column_ref()?)
-        } else {
-            None
-        };
+            loop {
+                group_by.push(self.column_ref()?);
+                if !self.eat_symbol(',') {
+                    break;
+                }
+            }
+        }
         let having = if self.eat_keyword("HAVING") {
             Some(self.parse_having_condition()?)
         } else {
@@ -1984,7 +1988,7 @@ fn run_with(
             &projection,
             filter.as_ref(),
             &joins,
-            group_by.as_deref(),
+            &group_by,
             having.as_ref(),
             distinct,
             order_by,
@@ -2278,7 +2282,7 @@ fn select(
     projection: &Projection,
     filter: Option<&Condition>,
     joins: &[Join],
-    group_by: Option<&str>,
+    group_by: &[String],
     having: Option<&Condition>,
     distinct: bool,
     order_by: Option<(String, bool)>,
@@ -2389,15 +2393,20 @@ fn select(
             .any(|item| matches!(item, SelectItem::Aggregate { .. })),
         Projection::All => false,
     };
-    let aggregated = group_by.is_some() || has_aggregate;
+    let aggregated = !group_by.is_empty() || has_aggregate;
 
-    if let Some(group_column) = group_by {
+    if !group_by.is_empty() {
         let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
         for row in rows {
-            let key = row
-                .get(group_column)
-                .map(Value::to_string)
-                .unwrap_or_else(|| "null".to_string());
+            let key = group_by
+                .iter()
+                .map(|column| {
+                    row.get(column)
+                        .map(Value::to_string)
+                        .unwrap_or_else(|| "null".to_string())
+                })
+                .collect::<Vec<_>>()
+                .join("|");
             if let Some((_, members)) = groups.iter_mut().find(|(existing, _)| *existing == key) {
                 members.push(row);
             } else {
@@ -3581,6 +3590,40 @@ mod tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn group_by_multiple_columns() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE sales (id, region, year, amount)")
+            .unwrap();
+        for (id, region, year, amount) in [
+            ("1", "north", 2024, 10),
+            ("2", "north", 2024, 5),
+            ("3", "north", 2025, 7),
+            ("4", "south", 2024, 3),
+        ] {
+            db.execute(&format!(
+                "INSERT INTO sales (id, region, year, amount) VALUES ('{id}', '{region}', {year}, {amount})"
+            ))
+            .unwrap();
+        }
+        let result = db
+            .execute("SELECT region, year, SUM(amount) AS total FROM sales GROUP BY region, year ORDER BY region")
+            .unwrap();
+        let rows = match result {
+            QueryResult::Rows(rows) => rows,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        assert_eq!(rows.len(), 3);
+        let find = |region: &str, year: i64| {
+            rows.iter()
+                .find(|row| row["region"] == json!(region) && row["year"] == json!(year))
+                .cloned()
+        };
+        assert_eq!(find("north", 2024).unwrap()["total"], json!(15));
+        assert_eq!(find("north", 2025).unwrap()["total"], json!(7));
+        assert_eq!(find("south", 2024).unwrap()["total"], json!(3));
     }
 
     #[test]

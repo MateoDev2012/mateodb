@@ -134,6 +134,8 @@ VALUES`, `SELECT` with `WHERE`/`AND`/`OR`, `INNER JOIN`, `LEFT JOIN`,
 
 `CASE WHEN ... THEN ... ELSE ... END` expressions in projections.
 
+Multi-column `GROUP BY a, b`.
+
 Upserts: `INSERT ... ON CONFLICT (col) DO NOTHING | DO UPDATE SET ...`.
 
 Set operations: `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`.
