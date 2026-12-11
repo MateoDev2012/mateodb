@@ -35,6 +35,7 @@ All notable changes to this project are documented in this file.
 - SQL `VACUUM` (checkpoints the WAL into a snapshot).
 - `SHOW INDEXES` and `SHOW VIEWS`.
 - `ALTER TABLE ... ALTER COLUMN ... SET/DROP NOT NULL`.
+- `ALTER TABLE ... ALTER COLUMN ... TYPE <type>` (validates existing rows).
 - Table aliases and aggregate `FILTER (WHERE ...)`.
 - `UPDATE ... FROM`, `DELETE ... USING` and column-to-column comparisons in
   `WHERE`.

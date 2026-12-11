@@ -338,6 +338,11 @@ enum Statement {
         column: String,
         not_null: bool,
     },
+    AlterColumnType {
+        table: String,
+        column: String,
+        column_type: ColumnType,
+    },
     ShowTables,
     ShowIndexes,
     ShowViews,
@@ -1093,6 +1098,17 @@ impl Parser {
         })
     }
 
+    fn parse_alter_type(&mut self, table: String, column: String) -> Result<Statement, SqlError> {
+        let word = self.ident()?;
+        let column_type =
+            ColumnType::parse(&word).ok_or_else(|| self.error(format!("unknown type {word}")))?;
+        Ok(Statement::AlterColumnType {
+            table,
+            column,
+            column_type,
+        })
+    }
+
     fn parse_if_not_exists(&mut self) -> Result<bool, SqlError> {
         if self.eat_keyword("IF") {
             self.expect_keyword("NOT")?;
@@ -1155,7 +1171,14 @@ impl Parser {
         if self.eat_keyword("ALTER") {
             self.eat_keyword("COLUMN");
             let column = self.ident()?;
+            if self.eat_keyword("TYPE") {
+                return self.parse_alter_type(table, column);
+            }
             if self.eat_keyword("SET") {
+                if self.eat_keyword("DATA") {
+                    self.expect_keyword("TYPE")?;
+                    return self.parse_alter_type(table, column);
+                }
                 if self.eat_keyword("DEFAULT") {
                     let value = self.literal()?;
                     return Ok(Statement::AlterColumnDefault {
@@ -2443,6 +2466,37 @@ fn alter_column_not_null(
     Ok(QueryResult::Ok)
 }
 
+fn alter_column_type(
+    db: &mut MateoDB,
+    table: &str,
+    column: &str,
+    column_type: ColumnType,
+) -> Result<QueryResult, SqlError> {
+    let mut schema = load_schema(db, table)?;
+    for (key, row) in db.entries(table) {
+        if let Some(value) = row.get(column) {
+            if !value.is_null() && !column_type.matches(value) {
+                return Err(SqlError::Execution(format!(
+                    "cannot change type: row {key} does not match {}",
+                    column_type.as_str()
+                )));
+            }
+        }
+    }
+    let Some(definition) = schema
+        .columns
+        .iter_mut()
+        .find(|definition| definition.name == column)
+    else {
+        return Err(SqlError::Execution(format!(
+            "column {column} does not exist in {table}"
+        )));
+    };
+    definition.column_type = column_type;
+    db.set(SCHEMA_COLLECTION, table, schema.to_json())?;
+    Ok(QueryResult::Ok)
+}
+
 fn show_indexes(db: &MateoDB) -> Result<QueryResult, SqlError> {
     let rows: Vec<Value> = db
         .entries(INDEX_COLLECTION)
@@ -2743,6 +2797,11 @@ fn run_with(
             column,
             not_null,
         } => alter_column_not_null(db, &table, &column, not_null),
+        Statement::AlterColumnType {
+            table,
+            column,
+            column_type,
+        } => alter_column_type(db, &table, &column, column_type),
         Statement::CreateTableAs { name, query } => {
             if db.get(SCHEMA_COLLECTION, &name).is_some() {
                 return Err(SqlError::Execution(format!("table {name} already exists")));
@@ -5241,6 +5300,29 @@ mod tests {
         db.execute("INSERT INTO t (id, v) VALUES ('2', null)")
             .unwrap();
         assert_eq!(db.len("t"), 2);
+    }
+
+    #[test]
+    fn alter_column_type_validates_existing_rows() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE t (id, v)").unwrap();
+        db.execute("INSERT INTO t (id, v) VALUES ('1', 'hello')")
+            .unwrap();
+        assert!(matches!(
+            db.execute("ALTER TABLE t ALTER COLUMN v TYPE INTEGER"),
+            Err(SqlError::Execution(_))
+        ));
+        db.execute("ALTER TABLE t ALTER COLUMN v TYPE TEXT")
+            .unwrap();
+        db.execute("ALTER TABLE t ALTER COLUMN v TYPE JSON")
+            .unwrap();
+        db.execute("UPDATE t SET v = 5 WHERE id = '1'").unwrap();
+        db.execute("ALTER TABLE t ALTER COLUMN v SET DATA TYPE INTEGER")
+            .unwrap();
+        assert!(matches!(
+            db.execute("INSERT INTO t (id, v) VALUES ('2', 'nope')"),
+            Err(SqlError::Execution(_))
+        ));
     }
 
     #[test]
