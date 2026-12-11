@@ -55,7 +55,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     match command {
         "info" => {
-            let db = MateoDB::open(&data)?;
+            let db = MateoDB::open_from_env(&data)?;
             println!("data: {}", data.display());
             println!("documents: {}", db.total_len());
             for collection in db.collections() {
@@ -64,7 +64,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         "backup" => {
             let out = out.ok_or("backup needs --out FILE")?;
-            let db = MateoDB::open(&data)?;
+            let db = MateoDB::open_from_env(&data)?;
             let mut collections = Map::new();
             for collection in db.collections() {
                 let mut entries = Map::new();

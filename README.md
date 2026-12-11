@@ -29,6 +29,8 @@ Highlights:
 - **Typed schemas**: INTEGER, REAL, TEXT, BOOLEAN and JSON columns with
   NOT NULL, UNIQUE, PRIMARY KEY, CHECK and REFERENCES constraints.
 - **Rust client**: `Client` for the HTTP server.
+- **Encryption at rest**: optional ChaCha20-Poly1305 with compressed snapshots.
+- **TLS and permissions**: TLS termination and per-collection token permissions.
 - **Thread-safe**: designed to be shared behind a read-write lock.
 - **Zero unsafe code** and no external services required.
 
@@ -226,6 +228,40 @@ print(get_user("42"))
 ```
 
 A Rust example is included: `cargo run --example discord_bot`.
+
+## Encryption at rest
+
+Set a 32-byte key as 64 hex characters and every WAL record and snapshot is
+sealed with ChaCha20-Poly1305; snapshots are gzip-compressed before encryption.
+
+```sh
+$env:MATEODB_KEY = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+```
+
+From Rust use `MateoDB::open_with_key("./data", key)` or
+`MateoDB::open_from_env("./data")`. The server and CLI honour `MATEODB_KEY`.
+
+## TLS and permissions
+
+```sh
+$env:MATEODB_TLS_P12 = "server.p12"      # PKCS#12 certificate + key
+$env:MATEODB_TLS_PASSWORD = "change-me"
+$env:MATEODB_USERS = "users.json"
+```
+
+`users.json`:
+
+```json
+{
+  "tokens": {
+    "admin-token": { "admin": true },
+    "bot-token": { "read": ["users", "guilds"], "write": ["users"] }
+  }
+}
+```
+
+A token can only touch the collections it is granted; `admin` bypasses the
+check. Without `MATEODB_USERS`, the single `--token` mode is used.
 
 ## Metrics
 

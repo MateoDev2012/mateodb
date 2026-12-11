@@ -208,7 +208,7 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         let engine = Arc::new(RwLock::new(MateoDB::in_memory()));
         std::thread::spawn(move || {
-            let _ = serve(listener, engine, None);
+            let _ = serve(listener, engine, None, crate::server::Auth::default(), None);
         });
 
         let client = Client::new(addr);

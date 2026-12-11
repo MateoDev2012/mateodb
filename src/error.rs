@@ -36,6 +36,8 @@ pub enum MateoDBError {
         /// Error message returned by the server.
         message: String,
     },
+    /// Encryption or decryption failed.
+    Crypto(String),
     /// A key changed between the transaction snapshot and its commit.
     Conflict {
         /// Collection of the conflicting key.
@@ -73,6 +75,7 @@ impl fmt::Display for MateoDBError {
             Self::Remote { status, message } => {
                 write!(f, "remote error {status}: {message}")
             }
+            Self::Crypto(message) => write!(f, "crypto error: {message}"),
         }
     }
 }
@@ -87,7 +90,8 @@ impl std::error::Error for MateoDBError {
             | Self::NoActiveTransaction
             | Self::TransactionOpen
             | Self::Conflict { .. }
-            | Self::Remote { .. } => None,
+            | Self::Remote { .. }
+            | Self::Crypto(_) => None,
         }
     }
 }

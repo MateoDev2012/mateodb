@@ -14,12 +14,13 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use native_tls::{Identity, TlsAcceptor};
 use serde_json::{json, Value};
 
 use crate::error::Result;
@@ -58,9 +59,97 @@ impl Metrics {
     }
 }
 
+/// Permissions granted to one API token.
+#[derive(Debug, Clone, Default)]
+pub struct Permissions {
+    /// Full access to every endpoint.
+    pub admin: bool,
+    /// Collections the token may read.
+    pub read: Vec<String>,
+    /// Collections the token may write.
+    pub write: Vec<String>,
+}
+
+impl Permissions {
+    fn allows(&self, collection: &str, write: bool) -> bool {
+        if self.admin {
+            return true;
+        }
+        let matches = |list: &[String]| list.iter().any(|entry| entry == collection);
+        if write {
+            matches(&self.write)
+        } else {
+            matches(&self.read) || matches(&self.write)
+        }
+    }
+}
+
+/// Token-based authentication and authorisation.
+#[derive(Debug, Clone, Default)]
+pub struct Auth {
+    tokens: std::collections::HashMap<String, Permissions>,
+}
+
+impl Auth {
+    /// Builds the configuration from JSON shaped like
+    /// {"tokens": {"token": {"admin": true}, "bot": {"read": ["users"]}}}.
+    #[must_use]
+    pub fn from_json(value: &Value) -> Self {
+        let mut tokens = std::collections::HashMap::new();
+        if let Some(entries) = value.get("tokens").and_then(Value::as_object) {
+            for (token, config) in entries {
+                let list = |name: &str| -> Vec<String> {
+                    config
+                        .get(name)
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                tokens.insert(
+                    token.clone(),
+                    Permissions {
+                        admin: config
+                            .get("admin")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        read: list("read"),
+                        write: list("write"),
+                    },
+                );
+            }
+        }
+        Self { tokens }
+    }
+
+    /// Returns true when no token is configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    fn permissions(&self, token: &str) -> Option<&Permissions> {
+        self.tokens.get(token)
+    }
+}
+
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 256;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// TLS material for the HTTP server.
+#[derive(Debug, Clone)]
+pub struct TlsConfig {
+    /// Path to a PKCS#12 (.p12/.pfx) file with the certificate and key.
+    pub identity_path: PathBuf,
+    /// Password protecting the PKCS#12 file.
+    pub password: String,
+}
 
 /// Configuration for the HTTP server.
 #[derive(Debug, Clone)]
@@ -71,6 +160,10 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// Optional bearer token required for every request.
     pub token: Option<String>,
+    /// Multi-token authentication with per-collection permissions.
+    pub auth: Auth,
+    /// Optional TLS configuration.
+    pub tls: Option<TlsConfig>,
 }
 
 impl Default for ServerConfig {
@@ -79,6 +172,8 @@ impl Default for ServerConfig {
             addr: "127.0.0.1:7700".to_string(),
             data_dir: PathBuf::from("mateodb-data"),
             token: None,
+            auth: Auth::default(),
+            tls: None,
         }
     }
 }
@@ -90,7 +185,28 @@ impl Default for ServerConfig {
 /// Returns an error when the database cannot be opened or the address cannot
 /// be bound.
 pub fn run(config: ServerConfig) -> Result<()> {
-    let engine = Arc::new(RwLock::new(MateoDB::open(&config.data_dir)?));
+    let mut config = config;
+    if let Ok(path) = std::env::var("MATEODB_USERS") {
+        let raw = std::fs::read_to_string(path)?;
+        let value: Value = serde_json::from_str(&raw)?;
+        config.auth = Auth::from_json(&value);
+    }
+    if let Ok(path) = std::env::var("MATEODB_TLS_P12") {
+        config.tls = Some(TlsConfig {
+            identity_path: path.into(),
+            password: std::env::var("MATEODB_TLS_PASSWORD").unwrap_or_default(),
+        });
+    }
+    let tls = match &config.tls {
+        Some(tls) => {
+            let identity =
+                Identity::from_pkcs12(&std::fs::read(&tls.identity_path)?, &tls.password)
+                    .map_err(std::io::Error::other)?;
+            Some(TlsAcceptor::new(identity).map_err(std::io::Error::other)?)
+        }
+        None => None,
+    };
+    let engine = Arc::new(RwLock::new(MateoDB::open_from_env(&config.data_dir)?));
     let listener = TcpListener::bind(&config.addr)?;
 
     println!("MateoDB server listening on http://{}", config.addr);
@@ -99,7 +215,7 @@ pub fn run(config: ServerConfig) -> Result<()> {
         println!("Authentication: bearer token enabled");
     }
 
-    serve(listener, engine, config.token)
+    serve(listener, engine, config.token, config.auth, tls)
 }
 
 /// Serves requests on an already bound listener.
@@ -112,9 +228,11 @@ pub fn serve(
     listener: TcpListener,
     engine: Arc<RwLock<MateoDB>>,
     token: Option<String>,
+    auth: Auth,
+    tls: Option<TlsAcceptor>,
 ) -> Result<()> {
     let connections = Arc::new(AtomicUsize::new(0));
-    let gate = Arc::new(TransactionGate::new());
+    let gate = Arc::new(TransactionGate::with_auth(auth));
     for stream in listener.incoming() {
         match stream {
             Ok(mut stream) => {
@@ -128,8 +246,22 @@ pub fn serve(
                 let token = token.clone();
                 let connections = Arc::clone(&connections);
                 let gate = Arc::clone(&gate);
+                let tls = tls.clone();
                 std::thread::spawn(move || {
-                    if let Err(err) = handle_connection(stream, &engine, &gate, token.as_deref()) {
+                    let _ = stream.set_read_timeout(Some(CONNECTION_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(CONNECTION_TIMEOUT));
+                    let result = match tls {
+                        Some(acceptor) => match acceptor.accept(stream) {
+                            Ok(tls_stream) => {
+                                handle_connection(tls_stream, &engine, &gate, token.as_deref())
+                            }
+                            Err(err) => {
+                                Err(crate::error::MateoDBError::Io(std::io::Error::other(err)))
+                            }
+                        },
+                        None => handle_connection(stream, &engine, &gate, token.as_deref()),
+                    };
+                    if let Err(err) = result {
                         eprintln!("connection error: {err}");
                     }
                     connections.fetch_sub(1, Ordering::SeqCst);
@@ -154,6 +286,7 @@ pub struct TransactionGate {
     state: Mutex<GateState>,
     changed: Condvar,
     metrics: Metrics,
+    auth: Auth,
 }
 
 impl TransactionGate {
@@ -161,6 +294,15 @@ impl TransactionGate {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a gate with token authentication enabled.
+    #[must_use]
+    pub fn with_auth(auth: Auth) -> Self {
+        Self {
+            auth,
+            ..Self::default()
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
@@ -229,6 +371,12 @@ impl TransactionGate {
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
     }
+
+    /// Returns the authentication configuration.
+    #[must_use]
+    pub fn auth(&self) -> &Auth {
+        &self.auth
+    }
 }
 
 /// A parsed HTTP request.
@@ -286,14 +434,6 @@ pub fn handle_request(
     token: Option<&str>,
     request: &Request,
 ) -> Response {
-    if let Some(expected) = token {
-        let expected_header = format!("Bearer {expected}");
-        let provided = request.headers.get("authorization").map(String::as_str);
-        if provided != Some(expected_header.as_str()) {
-            return Response::error(401, "unauthorized");
-        }
-    }
-
     let path = request.path.split('?').next().unwrap_or("/");
     let segments: Vec<String> = path
         .split('/')
@@ -303,10 +443,26 @@ pub fn handle_request(
     let method = request.method.as_str();
     let session = request.headers.get("x-transaction-id").map(String::as_str);
 
+    let permissions = match authenticate(gate, token, request) {
+        Ok(permissions) => permissions,
+        Err(response) => return response,
+    };
+
     if method == "POST" {
         if let [v1, tx, action] = segments.as_slice() {
             if v1 == "v1" && tx == "tx" {
                 return handle_transaction_control(engine, gate, action, session);
+            }
+        }
+    }
+
+    if let Some(permissions) = permissions {
+        if let [v1, collection, ..] = segments.as_slice() {
+            if v1 == "v1" && collection != "sql" && collection != "tx" {
+                let write = matches!(method, "PUT" | "DELETE" | "POST");
+                if !permissions.allows(collection, write) {
+                    return Response::error(403, "forbidden");
+                }
             }
         }
     }
@@ -381,6 +537,30 @@ pub fn handle_request(
     response
 }
 
+fn authenticate<'a>(
+    gate: &'a TransactionGate,
+    token: Option<&str>,
+    request: &Request,
+) -> std::result::Result<Option<&'a Permissions>, Response> {
+    let provided = request
+        .headers
+        .get("authorization")
+        .and_then(|value| value.strip_prefix("Bearer "));
+    let auth = gate.auth();
+    if !auth.is_empty() {
+        let Some(permissions) = provided.and_then(|value| auth.permissions(value)) else {
+            return Err(Response::error(401, "unauthorized"));
+        };
+        return Ok(Some(permissions));
+    }
+    if let Some(expected) = token {
+        if provided != Some(expected) {
+            return Err(Response::error(401, "unauthorized"));
+        }
+    }
+    Ok(None)
+}
+
 fn handle_transaction_control(
     engine: &RwLock<MateoDB>,
     gate: &TransactionGate,
@@ -439,16 +619,13 @@ fn handle_transaction_control(
     }
 }
 
-fn handle_connection(
-    stream: TcpStream,
+fn handle_connection<S: Read + Write>(
+    stream: S,
     engine: &RwLock<MateoDB>,
     gate: &TransactionGate,
     token: Option<&str>,
 ) -> Result<()> {
-    stream.set_read_timeout(Some(CONNECTION_TIMEOUT))?;
-    stream.set_write_timeout(Some(CONNECTION_TIMEOUT))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut writer = stream;
+    let mut reader = BufReader::new(stream);
 
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
@@ -479,7 +656,7 @@ fn handle_connection(
         .unwrap_or(0);
     if length > MAX_BODY_BYTES {
         let response = Response::error(413, "request body too large");
-        return write_response(&mut writer, &response);
+        return write_response(reader.get_mut(), &response);
     }
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body)?;
@@ -492,10 +669,10 @@ fn handle_connection(
     };
     let response = handle_request(engine, gate, token, &request);
     gate.metrics().record(response.status);
-    write_response(&mut writer, &response)
+    write_response(reader.get_mut(), &response)
 }
 
-fn write_response(stream: &mut TcpStream, response: &Response) -> Result<()> {
+fn write_response<S: Write>(stream: &mut S, response: &Response) -> Result<()> {
     let reason = match response.status {
         200 => "OK",
         400 => "Bad Request",
@@ -678,6 +855,36 @@ mod tests {
         let gate = TransactionGate::new();
         let response = handle_request(&engine, &gate, None, &request("POST", "/v1/tx/commit", ""));
         assert_eq!(response.status, 409);
+    }
+
+    #[test]
+    fn auth_permissions_are_enforced() {
+        let engine = RwLock::new(MateoDB::in_memory());
+        let auth = Auth::from_json(&json!({ "tokens": {
+            "admin": { "admin": true },
+            "bot": { "read": ["users"], "write": ["users"] }
+        }}));
+        let gate = TransactionGate::with_auth(auth);
+
+        let mut put = request("PUT", "/v1/users/1", r#"{"name":"Mateo"}"#);
+        put.headers
+            .insert("authorization".to_string(), "Bearer bot".to_string());
+        assert_eq!(handle_request(&engine, &gate, None, &put).status, 200);
+
+        let mut forbidden = request("PUT", "/v1/other/1", "{}");
+        forbidden
+            .headers
+            .insert("authorization".to_string(), "Bearer bot".to_string());
+        assert_eq!(handle_request(&engine, &gate, None, &forbidden).status, 403);
+
+        let mut admin = request("PUT", "/v1/other/1", "{}");
+        admin
+            .headers
+            .insert("authorization".to_string(), "Bearer admin".to_string());
+        assert_eq!(handle_request(&engine, &gate, None, &admin).status, 200);
+
+        let missing = request("GET", "/v1/users/1", "");
+        assert_eq!(handle_request(&engine, &gate, None, &missing).status, 401);
     }
 
     #[test]

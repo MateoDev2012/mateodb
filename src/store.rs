@@ -6,9 +6,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde_json::{json, Value};
 
 use crate::error::{MateoDBError, Result};
@@ -35,6 +40,15 @@ const WAL_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
 ///     let mut db = MateoDB::in_memory();
 ///     db.set("users", "1", json!({"name": "Mateo"})).unwrap();
 ///     assert_eq!(db.get("users", "1"), Some(&json!({"name": "Mateo"})));
+#[derive(Clone, Copy)]
+struct SecretKey([u8; 32]);
+
+impl std::fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretKey(***)")
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct MateoDB {
     path: Option<PathBuf>,
@@ -42,6 +56,7 @@ pub struct MateoDB {
     wal: Option<File>,
     transaction: Option<ActiveTransaction>,
     indexes: HashMap<(String, String), SecondaryIndex>,
+    key: Option<SecretKey>,
 }
 
 #[derive(Debug, Default)]
@@ -68,16 +83,57 @@ impl MateoDB {
     /// Returns [MateoDBError] when the directory cannot be created, a file
     /// cannot be read, or the WAL contains a corrupted record.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_inner(path, None)
+    }
+
+    /// Opens a store, using the MATEODB_KEY environment variable when set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError] when the key is malformed or the store fails to
+    /// open.
+    pub fn open_from_env(path: impl AsRef<Path>) -> Result<Self> {
+        match std::env::var("MATEODB_KEY") {
+            Ok(value) => {
+                let key = key_from_hex(&value).ok_or_else(|| {
+                    MateoDBError::Crypto("MATEODB_KEY must be 64 hex characters".to_string())
+                })?;
+                Self::open_with_key(path, key)
+            }
+            Err(_) => Self::open(path),
+        }
+    }
+
+    /// Opens (or creates) a durable store encrypted at rest with a 32-byte key.
+    ///
+    /// Snapshots are compressed and encrypted, and every WAL record is sealed
+    /// with ChaCha20-Poly1305.
+    ///
+    /// # Errors
+    ///
+    /// Returns [MateoDBError] when the key is wrong or a file is corrupted.
+    pub fn open_with_key(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
+        Self::open_inner(path, Some(SecretKey(key)))
+    }
+
+    fn open_inner(path: impl AsRef<Path>, key: Option<SecretKey>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         fs::create_dir_all(&path)?;
 
         let snapshot_path = path.join(SNAPSHOT_FILE);
         let collections = if snapshot_path.exists() {
-            let raw = fs::read_to_string(&snapshot_path)?;
-            if raw.trim().is_empty() {
+            let raw = fs::read(&snapshot_path)?;
+            let payload = if raw.starts_with(b"MDB1") {
+                let hex = String::from_utf8_lossy(&raw[4..]);
+                let decrypted = decrypt_bytes(key, hex.trim())?;
+                decompress(&decrypted)?
+            } else {
+                raw
+            };
+            if payload.iter().all(u8::is_ascii_whitespace) {
                 HashMap::new()
             } else {
-                let value: Value = serde_json::from_str(&raw)?;
+                let value: Value = serde_json::from_slice(&payload)?;
                 parse_snapshot(value)?
             }
         } else {
@@ -97,6 +153,7 @@ impl MateoDB {
             wal: Some(wal),
             transaction: None,
             indexes: HashMap::new(),
+            key,
         };
         db.replay()?;
         Ok(db)
@@ -451,7 +508,14 @@ impl MateoDB {
         let snapshot = json!({ "collections": self.collections });
         {
             let mut file = File::create(&tmp_path)?;
-            serde_json::to_writer(&mut file, &snapshot)?;
+            match self.key {
+                Some(key) => {
+                    let compressed = compress(&serde_json::to_vec(&snapshot)?)?;
+                    file.write_all(b"MDB1")?;
+                    file.write_all(encrypt_bytes(key, &compressed)?.as_bytes())?;
+                }
+                None => file.write_all(&serde_json::to_vec(&snapshot)?)?,
+            }
             file.write_all(b"\n")?;
             file.sync_all()?;
         }
@@ -505,9 +569,13 @@ impl MateoDB {
     }
 
     fn append(&mut self, record: &Value) -> Result<()> {
+        let plaintext = serde_json::to_vec(record)?;
+        let mut line = match self.key {
+            Some(key) => serde_json::to_vec(&json!({ "enc": encrypt_bytes(key, &plaintext)? }))?,
+            None => plaintext,
+        };
+        line.push(b'\n');
         if let Some(wal) = self.wal.as_mut() {
-            let mut line = serde_json::to_vec(record)?;
-            line.push(b'\n');
             wal.write_all(&line)?;
             wal.sync_data()?;
         }
@@ -531,12 +599,24 @@ impl MateoDB {
             if line.trim().is_empty() {
                 continue;
             }
-            let record: Value =
+            let parsed: Value =
                 serde_json::from_str(line).map_err(|err| MateoDBError::Corrupt {
                     path: wal_path.clone(),
                     line: index + 1,
                     message: err.to_string(),
                 })?;
+            let record: Value = match parsed.get("enc").and_then(Value::as_str) {
+                Some(sealed) => {
+                    let plaintext =
+                        decrypt_bytes(self.key, sealed).map_err(|err| MateoDBError::Corrupt {
+                            path: wal_path.clone(),
+                            line: index + 1,
+                            message: err.to_string(),
+                        })?;
+                    serde_json::from_slice(&plaintext)?
+                }
+                None => parsed,
+            };
             match record.get("op").and_then(Value::as_str) {
                 Some("tx_begin") => pending = Some(Vec::new()),
                 Some("tx_commit") => {
@@ -589,6 +669,94 @@ impl MateoDB {
         if empty {
             self.collections.remove(collection);
         }
+    }
+}
+
+/// Parses a 64-character hex string into a 32-byte encryption key.
+#[must_use]
+pub fn key_from_hex(value: &str) -> Option<[u8; 32]> {
+    let bytes = from_hex(value)?;
+    bytes.try_into().ok()
+}
+
+fn encrypt_bytes(key: SecretKey, plaintext: &[u8]) -> Result<String> {
+    let cipher = ChaCha20Poly1305::new_from_slice(&key.0)
+        .map_err(|_| MateoDBError::Crypto("invalid key".to_string()))?;
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::getrandom(&mut nonce_bytes).map_err(|err| MateoDBError::Crypto(err.to_string()))?;
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let sealed = cipher
+        .encrypt(nonce, plaintext)
+        .map_err(|_| MateoDBError::Crypto("encryption failed".to_string()))?;
+    let mut payload = nonce_bytes.to_vec();
+    payload.extend_from_slice(&sealed);
+    Ok(to_hex(&payload))
+}
+
+fn decrypt_bytes(key: Option<SecretKey>, hex: &str) -> Result<Vec<u8>> {
+    let Some(key) = key else {
+        return Err(MateoDBError::Crypto(
+            "encrypted data found but no key was provided".to_string(),
+        ));
+    };
+    let payload =
+        from_hex(hex).ok_or_else(|| MateoDBError::Crypto("invalid hex payload".to_string()))?;
+    if payload.len() < 12 {
+        return Err(MateoDBError::Crypto("payload is too short".to_string()));
+    }
+    let (nonce_bytes, sealed) = payload.split_at(12);
+    let cipher = ChaCha20Poly1305::new_from_slice(&key.0)
+        .map_err(|_| MateoDBError::Crypto("invalid key".to_string()))?;
+    cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), sealed)
+        .map_err(|_| {
+            MateoDBError::Crypto("decryption failed: wrong key or corrupted data".to_string())
+        })
+}
+
+fn compress(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(bytes)?;
+    Ok(encoder.finish()?)
+}
+
+fn decompress(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut decoder = GzDecoder::new(bytes);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut index = 0;
+    while index < bytes.len() {
+        let high = hex_digit(bytes[index])?;
+        let low = hex_digit(bytes[index + 1])?;
+        out.push(high * 16 + low);
+        index += 2;
+    }
+    Some(out)
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -779,6 +947,37 @@ mod tests {
         fs::write(dir.join(WAL_FILE), wal).unwrap();
         let db = MateoDB::open(&dir).unwrap();
         assert_eq!(db.get("c", "k"), Some(&json!(1)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_store_roundtrip() {
+        let dir = temp_dir("encrypted");
+        let key = [7u8; 32];
+        {
+            let mut db = MateoDB::open_with_key(&dir, key).unwrap();
+            db.set("c", "k", json!({"secret": "value"})).unwrap();
+            db.compact().unwrap();
+            db.set("c", "k2", json!("another")).unwrap();
+        }
+        let raw = fs::read(dir.join(WAL_FILE)).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(!text.contains("another"), "WAL must not leak plaintext");
+
+        let db = MateoDB::open_with_key(&dir, key).unwrap();
+        assert_eq!(db.get("c", "k"), Some(&json!({"secret": "value"})));
+        assert_eq!(db.get("c", "k2"), Some(&json!("another")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrong_key_fails() {
+        let dir = temp_dir("wrong-key");
+        {
+            let mut db = MateoDB::open_with_key(&dir, [1u8; 32]).unwrap();
+            db.set("c", "k", json!(1)).unwrap();
+        }
+        assert!(MateoDB::open_with_key(&dir, [2u8; 32]).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

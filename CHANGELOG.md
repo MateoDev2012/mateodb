@@ -2,7 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
-## Unreleased
+## 0.4.0 - 2026-12-10
+
+Final release of the 0.4 line. Same feature set as 0.3.5; the public API is
+declared stable for the 0.4 series.
+
+## 0.3.5 - 2026-12-10
 
 ### Added
 
@@ -22,9 +27,13 @@ All notable changes to this project are documented in this file.
 
 - `Response` now carries its content type, so `/metrics` can return text.
 
-### Notes
+### Added (continued)
 
-- Encryption at rest and TLS are not implemented yet.
+- Encryption at rest with ChaCha20-Poly1305 and gzip-compressed snapshots
+  (`MATEODB_KEY`, `MateoDB::open_with_key`, `MateoDB::open_from_env`).
+- TLS support via PKCS#12 identities (`MATEODB_TLS_P12`).
+- Multi-token authentication with per-collection read/write permissions
+  (`MATEODB_USERS`).
 
 ### Added
 
