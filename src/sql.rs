@@ -256,12 +256,25 @@ enum Statement {
         table: String,
     },
     Explain(Box<Statement>),
+    Compound {
+        left: Box<Statement>,
+        op: SetOp,
+        right: Box<Statement>,
+    },
     Begin,
     Commit,
     Rollback,
     Savepoint(String),
     ReleaseSavepoint(String),
     RollbackToSavepoint(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SetOp {
+    Union,
+    UnionAll,
+    Intersect,
+    Except,
 }
 
 #[derive(Debug)]
@@ -595,7 +608,7 @@ impl Parser {
         let statement = match keyword.to_ascii_uppercase().as_str() {
             "CREATE" => self.parse_create()?,
             "INSERT" => self.parse_insert()?,
-            "SELECT" => self.parse_select()?,
+            "SELECT" => self.parse_query()?,
             "UPDATE" => self.parse_update()?,
             "DELETE" => self.parse_delete()?,
             "DROP" => self.parse_drop()?,
@@ -636,6 +649,33 @@ impl Parser {
             return Err(self.error("unexpected tokens after statement"));
         }
         Ok(statement)
+    }
+
+    fn parse_query(&mut self) -> Result<Statement, SqlError> {
+        let mut left = self.parse_select()?;
+        loop {
+            let op = if self.eat_keyword("UNION") {
+                if self.eat_keyword("ALL") {
+                    SetOp::UnionAll
+                } else {
+                    SetOp::Union
+                }
+            } else if self.eat_keyword("INTERSECT") {
+                SetOp::Intersect
+            } else if self.eat_keyword("EXCEPT") {
+                SetOp::Except
+            } else {
+                break;
+            };
+            self.expect_keyword("SELECT")?;
+            let right = self.parse_select()?;
+            left = Statement::Compound {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
     }
 
     fn parse_create(&mut self) -> Result<Statement, SqlError> {
@@ -1403,6 +1443,51 @@ fn run(db: &mut MateoDB, statement: Statement) -> Result<QueryResult, SqlError> 
         Statement::AlterTableAddColumn { table, column } => add_column(db, &table, column),
         Statement::Truncate { table } => truncate(db, &table),
         Statement::Explain(statement) => explain(db, &statement),
+        Statement::Compound { left, op, right } => {
+            let left = run(db, *left)?;
+            let right = run(db, *right)?;
+            let (QueryResult::Rows(mut left_rows), QueryResult::Rows(right_rows)) = (left, right)
+            else {
+                return Err(SqlError::Execution(
+                    "set operations require SELECT statements".to_string(),
+                ));
+            };
+            let right_keys: std::collections::HashSet<String> =
+                right_rows.iter().map(Value::to_string).collect();
+            let rows: Vec<Value> = match op {
+                SetOp::UnionAll => {
+                    left_rows.extend(right_rows);
+                    left_rows
+                }
+                SetOp::Union => {
+                    let mut seen = std::collections::HashSet::new();
+                    left_rows
+                        .into_iter()
+                        .chain(right_rows)
+                        .filter(|row| seen.insert(row.to_string()))
+                        .collect()
+                }
+                SetOp::Intersect => {
+                    let mut seen = std::collections::HashSet::new();
+                    left_rows
+                        .into_iter()
+                        .filter(|row| {
+                            right_keys.contains(&row.to_string()) && seen.insert(row.to_string())
+                        })
+                        .collect()
+                }
+                SetOp::Except => {
+                    let mut seen = std::collections::HashSet::new();
+                    left_rows
+                        .into_iter()
+                        .filter(|row| {
+                            !right_keys.contains(&row.to_string()) && seen.insert(row.to_string())
+                        })
+                        .collect()
+                }
+            };
+            Ok(QueryResult::Rows(rows))
+        }
         Statement::Begin => {
             db.begin()?;
             Ok(QueryResult::Ok)
@@ -2429,6 +2514,50 @@ mod tests {
             QueryResult::Rows(rows) => assert_eq!(rows[0]["plan"], json!("IndexScan")),
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn set_operations() {
+        let mut db = MateoDB::in_memory();
+        db.execute("CREATE TABLE t (id)").unwrap();
+        db.execute("INSERT INTO t (id) VALUES ('1')").unwrap();
+        db.execute("INSERT INTO t (id) VALUES ('2')").unwrap();
+
+        let rows = |result: QueryResult| match result {
+            QueryResult::Rows(rows) => rows,
+            other => panic!("unexpected result: {other:?}"),
+        };
+
+        assert_eq!(
+            rows(
+                db.execute("SELECT id FROM t WHERE id = '1' UNION SELECT id FROM t WHERE id = '2'")
+                    .unwrap()
+            )
+            .len(),
+            2
+        );
+        assert_eq!(
+            rows(
+                db.execute("SELECT id FROM t UNION ALL SELECT id FROM t")
+                    .unwrap()
+            )
+            .len(),
+            4
+        );
+        assert_eq!(
+            rows(
+                db.execute("SELECT id FROM t INTERSECT SELECT id FROM t WHERE id = '1'")
+                    .unwrap()
+            ),
+            vec![json!({ "id": "1" })]
+        );
+        assert_eq!(
+            rows(
+                db.execute("SELECT id FROM t EXCEPT SELECT id FROM t WHERE id = '1'")
+                    .unwrap()
+            ),
+            vec![json!({ "id": "2" })]
+        );
     }
 
     #[test]

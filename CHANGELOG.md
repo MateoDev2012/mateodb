@@ -25,6 +25,7 @@ All notable changes to this project are documented in this file.
 - Declared indexes: `CREATE [UNIQUE] INDEX` (unique indexes are enforced on
   insert and update) and `EXPLAIN` to inspect the query plan.
 - The planner now uses an index only when one is declared for the column.
+- Set operations: `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`.
 
 ## 0.4.0 - 2026-12-10
 

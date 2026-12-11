@@ -130,6 +130,8 @@ VALUES`, `SELECT` with `WHERE`/`AND`/`OR`, `INNER JOIN`, `LEFT JOIN`,
 `ORDER BY`, `LIMIT`/`OFFSET`, `BETWEEN`, `LIKE`, `IN`, `DISTINCT`,
 `UPDATE ... SET` and `DELETE FROM`.
 
+Set operations: `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT`.
+
 DDL and indexes: `DROP TABLE`, `ALTER TABLE ... ADD COLUMN`, `TRUNCATE`,
 `CREATE [UNIQUE] INDEX name ON table (column, ...)`, `DROP INDEX` and
 `EXPLAIN <statement>` to see the chosen plan.
