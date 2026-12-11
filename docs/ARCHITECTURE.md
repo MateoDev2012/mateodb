@@ -139,7 +139,8 @@ open(dir)
 WAL. It is rejected while a transaction is open.
 
 1. Read the previous manifest to obtain `seq` (default 1, else `seq + 1`).
-2. Encode `{"collections": ...}` (see section 1.4).
+2. Encode `{"collections": ..., "indexes": [...]}` (see section 1.4):
+   the built secondary indexes travel with the snapshot.
 3. Write the blob into `snapshot-{seq}.pages.tmp` through a `PageStore`.
 4. `fs::rename` the temporary file to `snapshot-{seq}.pages` (atomic on the same
    filesystem).
@@ -212,7 +213,8 @@ Commit then:
 1. Writes `tx_begin`, all buffered records, and `tx_commit` to the WAL in one
    write, followed by fsync.
 2. Applies the writes to the in-memory collections.
-3. Invalidates the affected secondary-index caches.
+3. Updates every cached secondary index of the touched rows (remove the old
+   entry, insert the new one).
 4. Runs the checkpoint check.
 
 Rollback simply drops the transaction.
@@ -229,7 +231,7 @@ Rollback simply drops the transaction.
 
 ## 3. Secondary indexes (`src/index.rs`)
 
-`SecondaryIndex` is an in-memory B-tree index used by the query planner:
+`SecondaryIndex` is a B-tree index used by the query planner:
 
 ```
 entries : BTreeMap<Vec<IndexKey>, BTreeSet<String>>
@@ -239,7 +241,8 @@ entries : BTreeMap<Vec<IndexKey>, BTreeSet<String>>
   `String`. Arrays and objects are not indexed. `OrderedF64` gives floats a
   total order so they can live in a B-tree.
 - `insert(row_key, row, columns)` indexes rows only when every column exists
-  and is a scalar.
+  and is a scalar; `remove(row_key, row, columns)` undoes it and drops keys
+  that become empty.
 - `exact(values)` returns row keys matching every value in column order.
 - `less_than` / `greater_than` build prefix-range queries on the first column,
   optionally inclusive.
@@ -247,8 +250,18 @@ entries : BTreeMap<Vec<IndexKey>, BTreeSet<String>>
   enforce UNIQUE indexes.
 
 Indexes are cached per `(collection, column)` in `MateoDB::indexes` and built
-lazily by `ensure_index`. Any write to a collection drops its cached indexes,
-so the next query rebuilds them.
+lazily by `ensure_index` from the stored rows (using the full column list when
+a declared index starts with that column). Writes update the cached trees
+incrementally instead of dropping them. Changing index metadata in
+`_indexes` clears the cache, and the affected trees are rebuilt on next use.
+
+**Persistence.** `SecondaryIndex` implements `Serialize`/`Deserialize` as a
+list of `(key, row keys)` pairs (`IndexKey` round-trips as a plain JSON
+scalar). `compact()` embeds the cached indexes in the snapshot payload, so a
+reopened database starts with them already built. WAL replay applies each
+record to both the collections and the cached indexes, keeping them in sync
+with data written after the checkpoint. Indexes that were never built are
+simply rebuilt lazily when first queried.
 
 ---
 

@@ -30,6 +30,16 @@ const WAL_CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024;
 const SNAPSHOT_MANIFEST: &str = "snapshot.meta";
 const SNAPSHOT_POOL_PAGES: usize = 64;
 
+/// Collection holding declared index metadata (name, table, columns, unique).
+pub const INDEX_COLLECTION: &str = "_indexes";
+
+/// A secondary index kept in memory and persisted with checkpoints.
+#[derive(Debug, Clone)]
+struct CachedIndex {
+    columns: Vec<String>,
+    index: SecondaryIndex,
+}
+
 /// A durable, JSON-document key-value store organised in collections.
 ///
 /// Each collection behaves like a table of documents keyed by a string.
@@ -63,7 +73,7 @@ pub struct MateoDB {
     wal: Option<File>,
     wal_path: Option<PathBuf>,
     transaction: Option<ActiveTransaction>,
-    indexes: HashMap<(String, String), SecondaryIndex>,
+    indexes: HashMap<(String, String), CachedIndex>,
     key: Option<SecretKey>,
 }
 
@@ -148,13 +158,13 @@ impl MateoDB {
         let path = path.as_ref().to_path_buf();
         fs::create_dir_all(&path)?;
 
-        let collections = match read_manifest(&path)? {
+        let (collections, indexes) = match read_manifest(&path)? {
             Some((head, file_name, _)) => {
                 let mut pages = PageStore::open(path.join(&file_name), SNAPSHOT_POOL_PAGES)?;
                 let raw = pages.read_blob(head)?;
                 let payload = decode_snapshot(key, &raw)?;
                 if payload.iter().all(u8::is_ascii_whitespace) {
-                    HashMap::new()
+                    (HashMap::new(), HashMap::new())
                 } else {
                     let value: Value = serde_json::from_slice(&payload)?;
                     parse_snapshot(value)?
@@ -166,13 +176,13 @@ impl MateoDB {
                     let raw = fs::read(&snapshot_path)?;
                     let payload = decode_snapshot(key, &raw)?;
                     if payload.iter().all(u8::is_ascii_whitespace) {
-                        HashMap::new()
+                        (HashMap::new(), HashMap::new())
                     } else {
                         let value: Value = serde_json::from_slice(&payload)?;
                         parse_snapshot(value)?
                     }
                 } else {
-                    HashMap::new()
+                    (HashMap::new(), HashMap::new())
                 }
             }
         };
@@ -197,7 +207,7 @@ impl MateoDB {
             wal: Some(wal),
             wal_path: Some(wal_path),
             transaction: None,
-            indexes: HashMap::new(),
+            indexes,
             key,
         };
         db.replay(&segments)?;
@@ -243,7 +253,6 @@ impl MateoDB {
     ///
     /// Returns [MateoDBError] if the record cannot be written or synced.
     pub fn set(&mut self, collection: &str, key: &str, value: Value) -> Result<()> {
-        self.invalidate_indexes(collection);
         let record = json!({
             "op": "set",
             "collection": collection,
@@ -259,11 +268,17 @@ impl MateoDB {
             transaction.records.push(record);
             return Ok(());
         }
+        let previous = self
+            .collections
+            .get(collection)
+            .and_then(|entries| entries.get(key))
+            .cloned();
         self.append(&record)?;
         self.collections
             .entry(collection.to_string())
             .or_default()
-            .insert(key.to_string(), value);
+            .insert(key.to_string(), value.clone());
+        self.update_indexes(collection, key, previous.as_ref(), Some(&value));
         self.maybe_checkpoint()?;
         Ok(())
     }
@@ -274,10 +289,10 @@ impl MateoDB {
     ///
     /// Returns [MateoDBError] if the deletion cannot be written to the WAL.
     pub fn delete(&mut self, collection: &str, key: &str) -> Result<bool> {
-        if self.get(collection, key).is_none() {
+        let previous = self.get(collection, key).cloned();
+        let Some(previous) = previous else {
             return Ok(false);
-        }
-        self.invalidate_indexes(collection);
+        };
         let record = json!({
             "op": "delete",
             "collection": collection,
@@ -294,6 +309,7 @@ impl MateoDB {
         }
         self.append(&record)?;
         self.remove_from_memory(collection, key);
+        self.update_indexes(collection, key, Some(&previous), None);
         self.maybe_checkpoint()?;
         Ok(true)
     }
@@ -377,16 +393,24 @@ impl MateoDB {
         }
 
         for (collection, entries) in transaction.writes {
-            self.invalidate_indexes(&collection);
             for (key, value) in entries {
+                let previous = self
+                    .collections
+                    .get(&collection)
+                    .and_then(|map| map.get(&key))
+                    .cloned();
                 match value {
                     Some(value) => {
                         self.collections
                             .entry(collection.clone())
                             .or_default()
-                            .insert(key, value);
+                            .insert(key.clone(), value.clone());
+                        self.update_indexes(&collection, &key, previous.as_ref(), Some(&value));
                     }
-                    None => self.remove_from_memory(&collection, &key),
+                    None => {
+                        self.remove_from_memory(&collection, &key);
+                        self.update_indexes(&collection, &key, previous.as_ref(), None);
+                    }
                 }
             }
         }
@@ -634,7 +658,13 @@ impl MateoDB {
         let file_name = format!("snapshot-{seq}.pages");
         let tmp_path = path.join(format!("{file_name}.tmp"));
 
-        let payload = encode_snapshot(self.key, &json!({ "collections": self.collections }))?;
+        let payload = encode_snapshot(
+            self.key,
+            &json!({
+                "collections": self.collections,
+                "indexes": indexes_to_value(&self.indexes),
+            }),
+        )?;
         let head = {
             let mut pages = PageStore::open(&tmp_path, SNAPSHOT_POOL_PAGES)?;
             let head = pages.write_blob(&payload)?;
@@ -680,20 +710,46 @@ impl MateoDB {
 
     /// Returns a cached secondary index for a collection column, building it
     /// on first use.
+    ///
+    /// When a declared index starts with this column, its full column list is
+    /// used so composite lookups share the same cache entry.
     pub fn ensure_index(&mut self, collection: &str, column: &str) -> &SecondaryIndex {
         let cache_key = (collection.to_string(), column.to_string());
         if !self.indexes.contains_key(&cache_key) {
+            let columns = self.declared_index_columns(collection, column);
             let mut index = SecondaryIndex::new();
             if let Some(rows) = self.collections.get(collection) {
+                let refs: Vec<&str> = columns.iter().map(String::as_str).collect();
                 for (key, row) in rows {
-                    index.insert(key.clone(), row, &[column]);
+                    index.insert(key.clone(), row, &refs);
                 }
             }
-            self.indexes.insert(cache_key.clone(), index);
+            self.indexes
+                .insert(cache_key.clone(), CachedIndex { columns, index });
         }
-        self.indexes
+        &self
+            .indexes
             .get(&cache_key)
             .expect("index was inserted above")
+            .index
+    }
+
+    fn declared_index_columns(&self, collection: &str, column: &str) -> Vec<String> {
+        self.entries(INDEX_COLLECTION)
+            .into_iter()
+            .filter(|(_, value)| value.get("table").and_then(Value::as_str) == Some(collection))
+            .filter_map(|(_, value)| {
+                let columns: Vec<String> = value
+                    .get("columns")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                (columns.first().map(String::as_str) == Some(column)).then_some(columns)
+            })
+            .next()
+            .unwrap_or_else(|| vec![column.to_string()])
     }
 
     fn maybe_checkpoint(&mut self) -> Result<()> {
@@ -710,9 +766,34 @@ impl MateoDB {
         Ok(())
     }
 
-    fn invalidate_indexes(&mut self, collection: &str) {
-        self.indexes
-            .retain(|(cached, _), _| cached.as_str() != collection);
+    /// Applies a row change to every cached index of the collection.
+    ///
+    /// Index metadata changes clear the cache instead: the affected trees are
+    /// rebuilt lazily from the stored rows on their next use.
+    fn update_indexes(
+        &mut self,
+        collection: &str,
+        key: &str,
+        previous: Option<&Value>,
+        current: Option<&Value>,
+    ) {
+        if collection == INDEX_COLLECTION {
+            self.indexes.clear();
+            return;
+        }
+        for ((cached_collection, _), cached) in &mut self.indexes {
+            if cached_collection != collection {
+                continue;
+            }
+            let CachedIndex { columns, index } = cached;
+            let refs: Vec<&str> = columns.iter().map(String::as_str).collect();
+            if let Some(previous) = previous {
+                index.remove(key, previous, &refs);
+            }
+            if let Some(current) = current {
+                index.insert(key.to_string(), current, &refs);
+            }
+        }
     }
 
     fn append(&mut self, record: &Value) -> Result<()> {
@@ -815,13 +896,27 @@ impl MateoDB {
         match op {
             "set" => {
                 if let Some(value) = record.get("value") {
+                    let previous = self
+                        .collections
+                        .get(collection)
+                        .and_then(|entries| entries.get(key))
+                        .cloned();
                     self.collections
                         .entry(collection.to_string())
                         .or_default()
                         .insert(key.to_string(), value.clone());
+                    self.update_indexes(collection, key, previous.as_ref(), Some(value));
                 }
             }
-            "delete" => self.remove_from_memory(collection, key),
+            "delete" => {
+                let previous = self
+                    .collections
+                    .get(collection)
+                    .and_then(|entries| entries.get(key))
+                    .cloned();
+                self.remove_from_memory(collection, key);
+                self.update_indexes(collection, key, previous.as_ref(), None);
+            }
             _ => {}
         }
     }
@@ -1004,12 +1099,62 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-fn parse_snapshot(value: Value) -> Result<HashMap<String, HashMap<String, Value>>> {
+type IndexCache = HashMap<(String, String), CachedIndex>;
+type Collections = HashMap<String, HashMap<String, Value>>;
+
+fn parse_snapshot(value: Value) -> Result<(Collections, IndexCache)> {
     let collections = value
         .get("collections")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    Ok(serde_json::from_value(collections)?)
+    Ok((
+        serde_json::from_value(collections)?,
+        parse_indexes(value.get("indexes")),
+    ))
+}
+
+fn indexes_to_value(indexes: &IndexCache) -> Value {
+    Value::Array(
+        indexes
+            .iter()
+            .map(|((collection, column), cached)| {
+                json!({
+                    "collection": collection,
+                    "column": column,
+                    "columns": cached.columns,
+                    "index": cached.index,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn parse_indexes(value: Option<&Value>) -> IndexCache {
+    let mut indexes = IndexCache::new();
+    let Some(Value::Array(entries)) = value else {
+        return indexes;
+    };
+    for entry in entries {
+        let collection = entry.get("collection").and_then(Value::as_str);
+        let column = entry.get("column").and_then(Value::as_str);
+        let columns = entry
+            .get("columns")
+            .cloned()
+            .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok());
+        let index = entry
+            .get("index")
+            .cloned()
+            .and_then(|value| serde_json::from_value::<SecondaryIndex>(value).ok());
+        if let (Some(collection), Some(column), Some(columns), Some(index)) =
+            (collection, column, columns, index)
+        {
+            indexes.insert(
+                (collection.to_string(), column.to_string()),
+                CachedIndex { columns, index },
+            );
+        }
+    }
+    indexes
 }
 
 #[cfg(test)]
@@ -1042,6 +1187,79 @@ mod tests {
         assert_eq!(db.get("users", "2"), None);
         assert_eq!(db.len("users"), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_is_maintained_incrementally() {
+        let mut db = MateoDB::in_memory();
+        db.set(
+            INDEX_COLLECTION,
+            "users_age",
+            json!({ "table": "users", "columns": ["age"], "unique": false }),
+        )
+        .unwrap();
+        db.set("users", "1", json!({ "age": 20 })).unwrap();
+        assert_eq!(
+            db.ensure_index("users", "age").exact(&[json!(20)]),
+            vec!["1"]
+        );
+        db.set("users", "1", json!({ "age": 30 })).unwrap();
+        assert!(db
+            .ensure_index("users", "age")
+            .exact(&[json!(20)])
+            .is_empty());
+        assert_eq!(
+            db.ensure_index("users", "age").exact(&[json!(30)]),
+            vec!["1"]
+        );
+        db.delete("users", "1").unwrap();
+        assert!(db
+            .ensure_index("users", "age")
+            .exact(&[json!(30)])
+            .is_empty());
+    }
+
+    #[test]
+    fn index_is_persisted_by_compact_and_replayed_from_wal() {
+        let dir = temp_dir("index-persist");
+        {
+            let mut db = MateoDB::open(&dir).unwrap();
+            db.set(
+                INDEX_COLLECTION,
+                "users_age",
+                json!({ "table": "users", "columns": ["age"], "unique": false }),
+            )
+            .unwrap();
+            db.set("users", "1", json!({ "age": 20 })).unwrap();
+            db.ensure_index("users", "age");
+            db.compact().unwrap();
+            db.set("users", "2", json!({ "age": 20 })).unwrap();
+            db.delete("users", "1").unwrap();
+        }
+        let mut db = MateoDB::open(&dir).unwrap();
+        assert!(db
+            .indexes
+            .contains_key(&("users".to_string(), "age".to_string())));
+        assert_eq!(
+            db.ensure_index("users", "age").exact(&[json!(20)]),
+            vec!["2"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_metadata_change_clears_cache() {
+        let mut db = MateoDB::in_memory();
+        db.set(
+            INDEX_COLLECTION,
+            "users_age",
+            json!({ "table": "users", "columns": ["age"], "unique": false }),
+        )
+        .unwrap();
+        db.set("users", "1", json!({ "age": 20 })).unwrap();
+        db.ensure_index("users", "age");
+        db.delete(INDEX_COLLECTION, "users_age").unwrap();
+        assert!(db.indexes.is_empty());
     }
 
     #[test]

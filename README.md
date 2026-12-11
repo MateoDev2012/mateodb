@@ -24,7 +24,8 @@ Highlights:
 - **HTTP/JSON server**: optional bearer-token authentication.
 - **Transactions**: snapshot isolation with write-conflict detection.
 - **SQL**: CREATE, INSERT, SELECT, UPDATE and DELETE over collections.
-- **Secondary indexes**: automatic B-tree indexes for SQL filters.
+- **Secondary indexes**: B-tree indexes for SQL filters, persisted with
+  checkpoints and maintained incrementally on writes.
 - **Joins and aggregates**: INNER/LEFT JOIN, GROUP BY, COUNT/SUM/AVG/MIN/MAX.
 - **Typed schemas**: INTEGER, REAL, TEXT, BOOLEAN and JSON columns with
   NOT NULL, UNIQUE, PRIMARY KEY, CHECK and REFERENCES constraints.

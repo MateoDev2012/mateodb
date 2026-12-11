@@ -11,6 +11,9 @@ All notable changes to this project are documented in this file.
 - Page-chained blob storage with reusable pages (`mateodb::pager`).
 - Checkpoints are now stored in disk pages through the buffer pool, with a
   manifest and copy-on-write rotation, while the in-memory map stays as cache.
+- Persistent secondary indexes: index B-trees are serialized into checkpoints,
+  loaded on open, kept in sync during WAL replay, and updated incrementally on
+  writes instead of being rebuilt after every change.
 
 - Savepoints: `MateoDB::savepoint`, `rollback_to_savepoint` and
   `release_savepoint`, plus SQL `BEGIN`, `COMMIT`, `ROLLBACK`,

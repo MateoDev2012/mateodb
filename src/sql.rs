@@ -19,10 +19,9 @@ use serde_json::{json, Map, Value};
 
 use crate::error::MateoDBError;
 use crate::index::IndexKey;
-use crate::store::MateoDB;
+use crate::store::{MateoDB, INDEX_COLLECTION};
 
 const SCHEMA_COLLECTION: &str = "_schema";
-const INDEX_COLLECTION: &str = "_indexes";
 const VIEW_COLLECTION: &str = "_views";
 const META_COLLECTION: &str = "_meta";
 
@@ -4218,7 +4217,7 @@ mod tests {
     }
 
     #[test]
-    fn index_is_invalidated_on_write() {
+    fn index_tracks_writes() {
         let mut db = database();
         let first = db.execute("SELECT id FROM users WHERE age = 20").unwrap();
         db.execute("UPDATE users SET age = 21 WHERE id = '1'")

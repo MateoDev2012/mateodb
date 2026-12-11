@@ -1,12 +1,19 @@
-//! In-memory secondary indexes used by the SQL query planner.
+//! Secondary indexes used by the SQL query planner.
+//!
+//! Each index is a B-tree mapping indexed column values to row keys. The tree
+//! lives in memory as a cache and is serialized into durable checkpoints, so a
+//! reopened database can serve index lookups without rebuilding from scratch.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::de::Error as DeError;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 /// Orderable representation of a JSON scalar.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "Value", into = "Value")]
 pub enum IndexKey {
     /// JSON null.
     Null,
@@ -31,6 +38,29 @@ impl IndexKey {
             Value::String(inner) => Some(Self::String(inner.clone())),
             _ => None,
         }
+    }
+}
+
+impl From<IndexKey> for Value {
+    fn from(key: IndexKey) -> Self {
+        match key {
+            IndexKey::Null => Value::Null,
+            IndexKey::Bool(inner) => Value::Bool(inner),
+            IndexKey::Number(inner) => {
+                serde_json::Number::from_f64(inner.0).map_or(Value::Null, Value::Number)
+            }
+            IndexKey::String(inner) => Value::String(inner),
+        }
+    }
+}
+
+impl TryFrom<Value> for IndexKey {
+    type Error = String;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        Self::from_value(&value).ok_or_else(|| {
+            "index keys must be JSON scalars (null, boolean, number or string)".to_string()
+        })
     }
 }
 
@@ -67,6 +97,32 @@ pub struct SecondaryIndex {
     entries: BTreeMap<Vec<IndexKey>, BTreeSet<String>>,
 }
 
+impl Serialize for SecondaryIndex {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let entries: Vec<(&Vec<IndexKey>, &BTreeSet<String>)> = self.entries.iter().collect();
+        entries.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SecondaryIndex {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let entries: Vec<(Vec<IndexKey>, BTreeSet<String>)> = Vec::deserialize(deserializer)?;
+        let mut index = Self::new();
+        for (key, rows) in entries {
+            if index.entries.insert(key, rows).is_some() {
+                return Err(D::Error::custom("duplicate key in serialized index"));
+            }
+        }
+        Ok(index)
+    }
+}
+
 impl SecondaryIndex {
     /// Creates an empty index.
     #[must_use]
@@ -87,6 +143,33 @@ impl SecondaryIndex {
             .collect();
         if let Some(key) = key {
             self.entries.entry(key).or_default().insert(row_key);
+        }
+    }
+
+    /// Removes a row from the index for the given columns.
+    ///
+    /// Rows with a missing or non-scalar value in any column were never
+    /// indexed, so removing them is a no-op.
+    pub fn remove(&mut self, row_key: &str, row: &Value, columns: &[&str]) {
+        if columns.is_empty() {
+            return;
+        }
+        let key: Option<Vec<IndexKey>> = columns
+            .iter()
+            .map(|column| row.get(*column).and_then(IndexKey::from_value))
+            .collect();
+        let Some(key) = key else {
+            return;
+        };
+        let empty = match self.entries.get_mut(&key) {
+            Some(keys) => {
+                keys.remove(row_key);
+                keys.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            self.entries.remove(&key);
         }
     }
 
@@ -238,5 +321,34 @@ mod tests {
     fn non_scalar_values_are_not_indexed() {
         assert_eq!(IndexKey::from_value(&json!([1, 2])), None);
         assert_eq!(IndexKey::from_value(&json!({"a": 1})), None);
+    }
+
+    #[test]
+    fn remove_drops_rows_and_empty_keys() {
+        let mut index = sample();
+        index.remove("b", &json!({ "age": 20 }), &["age"]);
+        assert!(index.exact(&[json!(20)]).is_empty());
+        assert_eq!(index.len(), 2);
+        index.remove("a", &json!({ "age": 17 }), &["age"]);
+        index.remove("c", &json!({ "age": 36 }), &["age"]);
+        assert!(index.is_empty());
+    }
+
+    #[test]
+    fn remove_ignores_unindexed_rows() {
+        let mut index = sample();
+        index.remove("d", &json!({ "name": "no age" }), &["age"]);
+        index.remove("missing", &json!({ "age": 20 }), &["age"]);
+        assert_eq!(index.len(), 3);
+    }
+
+    #[test]
+    fn serializes_and_deserializes() {
+        let index = sample();
+        let encoded = serde_json::to_value(&index).unwrap();
+        let decoded: SecondaryIndex = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.len(), index.len());
+        assert_eq!(decoded.exact(&[json!(20)]), vec!["b"]);
+        assert_eq!(decoded.stats(), index.stats());
     }
 }
